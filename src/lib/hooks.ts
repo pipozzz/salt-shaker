@@ -23,7 +23,8 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
     } finally {
       if (id === seq.current) setLoading(false)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // the caller's deps decide when to load again, like useEffect's
+    // eslint-disable-next-line react-hooks/exhaustive-deps, react/use-memo
   }, deps)
 
   useEffect(() => {

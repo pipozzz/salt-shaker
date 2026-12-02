@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.47.0
+
+**Access**
+
+- **Changes and runbook runs show a limited operator only their minions**: an operator limited by **Can run on** still sees every change and runbook run, with who started it and how it ended. The minions in its target, in each batch and step, and among those that failed, didn't return or never started are now only theirs. A step's ok count is counted on their minions. A batch with none of their minions isn't shown, and a running step's "batch X of Y" still counts all its minions. See [Roles](https://pipozzz.github.io/salt-shaker/reference/roles/).
+
+**Development**
+
+- `npm run test:later` runs the unit tests with the clock a year ahead, and CI runs it after `npm test`, so a test that depends on today's date fails when it's added. The history catch-up test no longer depends on it.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.46.1
 
 **Dependencies**

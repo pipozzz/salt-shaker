@@ -8,6 +8,7 @@ import type { Notifier } from './notify'
 import type { Expand } from './scope'
 import type { Message } from './summaries'
 import type { AuditRow, Env, SessionUser } from './types'
+import { visibleStep, type Visible } from './visible'
 
 /*
  * Runbooks run step by step, as the person who started them: each step goes through the same
@@ -289,6 +290,8 @@ export class RunbookRunner {
 const view = (r: Schema['runbook']['$inferSelect']) => ({ ...r, params: JSON.parse(r.params) as RunbookParam[], steps: JSON.parse(r.steps) as RunbookStep[], runners: JSON.parse(r.runners || '[]') as string[] })
 const NOT_YOURS = 'Only admins and the operators it names run this runbook'
 const runView = (r: RunRow) => ({ ...r, params: JSON.parse(r.params) as Record<string, string>, steps: JSON.parse(r.steps) as StepState[] })
+/** A run as a scoped user sees it: every step lists only their minions. */
+const visibleRun = (v: Visible, run: ReturnType<typeof runView>) => (v ? { ...run, steps: run.steps.map((s) => visibleStep(v, s)) } : run)
 
 export interface RouteDeps {
   db: Db
@@ -297,6 +300,8 @@ export interface RouteDeps {
   notifier: Pick<Notifier, 'emit'>
   audit: (row: AuditRow) => Promise<unknown>
   approval: 'off' | 'risky'
+  /** the minions a user may see; null (or left out) for all */
+  visibleTo?: (user: SessionUser) => Promise<Visible>
 }
 
 type RunbookRow = Schema['runbook']['$inferSelect']
@@ -413,6 +418,8 @@ export function runbookRoutes(d: RouteDeps) {
     return { user: u, userId: u.id, username: u.username ?? u.name, role: u.role ?? null }
   }
 
+  const seen = async (c: { get: (k: 'user') => Env['Variables']['user'] }) => (d.visibleTo ? d.visibleTo(c.get('user')!) : null)
+
   r.get('/runbooks', async (c) => c.json({ runbooks: (await d.db.select().from(t).orderBy(asc(t.name))).map(view), approval: d.approval }))
 
   const write = async (c: Context<Env>, id: number | null) => {
@@ -526,12 +533,13 @@ export function runbookRoutes(d: RouteDeps) {
     const id = Number(c.req.query('runbook'))
     const q = d.db.select().from(runs)
     const rows = await (Number.isInteger(id) && id > 0 ? q.where(eq(runs.runbookId, id)) : q).orderBy(desc(runs.id)).limit(50)
-    return c.json({ runs: rows.map(runView) })
+    const visible = await seen(c)
+    return c.json({ runs: rows.map((row) => visibleRun(visible, runView(row))) })
   })
 
   r.get('/runbook-runs/:id', async (c) => {
     const [row] = await d.db.select().from(runs).where(eq(runs.id, Number(c.req.param('id'))))
-    return row ? c.json({ run: runView(row) }) : c.json({ error: 'Not found' }, 404)
+    return row ? c.json({ run: visibleRun(await seen(c), runView(row)) }) : c.json({ error: 'Not found' }, 404)
   })
 
   /** A new run, as whoever asks, from the step that stopped this one; the steps before stay as they ran. */

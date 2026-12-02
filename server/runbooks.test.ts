@@ -60,7 +60,10 @@ describe.each(testDialects)('runbooks (%s)', (dialect) => {
       c.set('user', user)
       await next()
     })
-    const deps = { db, schema, runner, notifier, audit: async (r: { username: string; fun: string; target?: string | null }) => void audited.push(`${r.username} ${r.fun} ${r.target}`), approval }
+    const deps = { db, schema, runner, notifier, audit: async (r: { username: string; fun: string; target?: string | null }) => void audited.push(`${r.username} ${r.fun} ${r.target}`), approval,
+      // vic may see only web-02
+      visibleTo: async (u: SessionUser) => (u.id === vic.id ? new Set(['web-02']) : null),
+    }
     app.route('/api', runbookRoutes(deps))
     const call = async (as: SessionUser | null, method: string, path: string, body?: unknown) => {
       user = as
@@ -119,6 +122,13 @@ describe.each(testDialects)('runbooks (%s)', (dialect) => {
     expect(stopped.steps[1]).toMatchObject({ ok: 1, failed: ['web-02'], missing: [] })
     expect(calls).toHaveLength(2)
     expect(emitted).toEqual(['runbook: Runbook "Restart a service" stopped'])
+    // someone limited to web-02 sees the run with only that minion
+    const seen = (await call(vic, 'GET', `/runbook-runs/${runId}`)).body.run as { startedBy: string; steps: StepState[] }
+    expect(seen.startedBy).toBe('olga')
+    expect(seen.steps[0]).toMatchObject({ minions: ['web-02'], ok: 1, failed: [], missing: [] })
+    expect(seen.steps[1]).toMatchObject({ minions: ['web-02'], ok: 0, failed: ['web-02'], missing: [] })
+    const listed = (await call(vic, 'GET', '/runbook-runs')).body.runs as Array<{ steps: StepState[] }>
+    expect(listed[0].steps[1].minions).toEqual(['web-02'])
   })
 
   it('continues a stopped run from the step that stopped it, as whoever asks, keeping what ran before', async () => {

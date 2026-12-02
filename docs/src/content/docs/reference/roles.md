@@ -35,7 +35,7 @@ A limited user also sees only their minions, wherever the console shows what a m
 
 Which minions those are is worked out from the master's grains cache, as for running, and again every minute or so, so a minion that joins the fleet and matches their target shows up for them by itself.
 
-Who did what stays visible to everyone who may see it: the [audit log](/salt-shaker/guide/users-audit/#audit-log), [changes](/salt-shaker/guide/changes/) and runbook runs name the minions they ran on, whoever they are. The counts other instances read for the instance switcher are the whole fleet's.
+Who did what stays visible to everyone who may see it. [Changes](/salt-shaker/guide/changes/) and runbook runs still list every change and run, with who started it and how it ended, but name only their minions: in the target, in each batch and step, and among those that failed or didn't return. The [audit log](/salt-shaker/guide/users-audit/#audit-log) is left as it is, with the target each call named. The counts other instances read for the instance switcher are the whole fleet's.
 
 ## The console's own features
 

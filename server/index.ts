@@ -607,7 +607,7 @@ scheduler.runbooks = runbookScheduler({ db, schema, runner: runbookRunner, notif
 // first: Slack signs its requests instead of signing in, and targetRoutes' guard covers every /api route after it
 app.route('/api', slackRoutes({ db, schema, secret: config.slackSigningSecret, publicUrl: config.publicUrl, saltAs, audit }))
 app.route('/api', windowRoutes({ db, schema, audit }))
-app.route('/api', runbookRoutes({ db, schema, runner: runbookRunner, notifier, audit, approval: config.approval }))
+app.route('/api', runbookRoutes({ db, schema, runner: runbookRunner, notifier, audit, approval: config.approval, visibleTo }))
 app.route('/api', hookRoutes({ db, schema, runner: runbookRunner, notifier, audit, approval: config.approval }))
 app.route('/api', targetRoutes({ db, schema }))
 app.route('/api', noteRoutes({ db, schema, audit, visibleTo }))
@@ -632,7 +632,7 @@ const summary = () =>
 app.route('/api', peerRoutes({ db, schema, audit, self: summary }))
 app.route('/api', minionRoutes({ db, schema, collector: minions, salt, visibleTo }))
 app.route('/api', seenRoutes({ db, schema, checking: config.presenceMinutes > 0, visibleTo }))
-app.route('/api', changeRoutes({ db, schema, runner: changeRunner, notifier, audit, expand: expandTarget, approval: config.approval }))
+app.route('/api', changeRoutes({ db, schema, runner: changeRunner, notifier, audit, expand: expandTarget, approval: config.approval, visibleTo }))
 app.route('/api', vulnRoutes({ vulns, audit, visibleTo }))
 app.route('/api', automationRoutes({ db, schema, scheduler, notifier, audit }))
 

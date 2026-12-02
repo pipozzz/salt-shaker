@@ -5,7 +5,8 @@ import type { Db, Schema } from '../db'
 import type { Notifier } from '../notify'
 import { authorize } from '../policy'
 import { checkScope, loadScope, type Expand } from '../scope'
-import type { AuditRow, Env } from '../types'
+import type { AuditRow, Env, SessionUser } from '../types'
+import { pick, visibleChange, type Visible } from '../visible'
 import { TARGET_TYPES } from './automation'
 
 interface Deps {
@@ -16,10 +17,12 @@ interface Deps {
   audit: (row: AuditRow) => Promise<unknown>
   expand: Expand
   approval: 'off' | 'risky'
+  /** the minions a user may see; null (or left out) for all */
+  visibleTo?: (user: SessionUser) => Promise<Visible>
 }
 
 /** Changes: batched rollouts, and the approvals the policy asks for. See server/changes.ts. */
-export function changeRoutes({ db, schema, runner, notifier, audit, expand, approval }: Deps) {
+export function changeRoutes({ db, schema, runner, notifier, audit, expand, approval, visibleTo }: Deps) {
   const r = new Hono<Env>()
   const t = schema.change
 
@@ -35,6 +38,7 @@ export function changeRoutes({ db, schema, runner, notifier, audit, expand, appr
     const u = c.get('user')!
     return { userId: u.id, username: u.username ?? u.name, role: u.role ?? null }
   }
+  const seen = async (c: { get: (k: 'user') => Env['Variables']['user'] }) => (visibleTo ? visibleTo(c.get('user')!) : null)
   const view = (row: Schema['change']['$inferSelect']) => ({
     ...row,
     args: JSON.parse(row.args) as { arg: unknown[]; kwarg: Record<string, unknown> },
@@ -44,7 +48,8 @@ export function changeRoutes({ db, schema, runner, notifier, audit, expand, appr
 
   r.get('/changes', async (c) => {
     const rows = await db.select().from(t).orderBy(desc(t.id)).limit(200)
-    return c.json({ changes: rows.map(view), approval })
+    const visible = await seen(c)
+    return c.json({ changes: rows.map((row) => visibleChange(visible, view(row))), approval })
   })
 
   r.get('/changes/:id', async (c) => {
@@ -58,7 +63,8 @@ export function changeRoutes({ db, schema, runner, notifier, audit, expand, appr
     for (const b of v.batches) for (const m of b.minions) outcome[m] = 'running'
     for (const x of p.returns) outcome[x.minion] = (x.retcode ?? 0) !== 0 || x.success === false ? 'failed' : 'ok'
     for (const m of p.failed) outcome[m] = 'failed'
-    return c.json({ change: v, outcome })
+    const visible = await seen(c)
+    return c.json({ change: visibleChange(visible, v), outcome: pick(visible, outcome) })
   })
 
   r.post('/changes', async (c) => {

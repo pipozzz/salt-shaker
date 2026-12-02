@@ -41,6 +41,8 @@ export interface StepState extends ResolvedStep {
   fromRun?: number
   /** a step run in batches: each batch's job, oldest first; jid is the latest one's */
   batches?: Array<{ jid: string | null; minions: string[]; startedAt: string }>
+  /** how many minions it runs on in all, when it lists only some of them (to a user limited to some minions) */
+  minionCount?: number
   /** minions a batched step never got to, because a batch before failed */
   notStarted?: string[]
   /** a step that waits to go on: who let it, and when it started waiting */

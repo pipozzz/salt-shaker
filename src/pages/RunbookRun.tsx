@@ -187,7 +187,7 @@ export function RunbookRunPage() {
                         {s.batchSize && (
                           <span className="text-xs text-zinc-500 dark:text-zinc-400">
                             · in batches of {s.batchSize}
-                            {s.status === 'running' && s.batches && s.minions?.length ? `, batch ${Math.max(1, s.batches.length)} of ${Math.ceil(s.minions.length / batchCount(s.batchSize, s.minions.length))}` : ''}
+                            {s.status === 'running' && s.batches && s.minions?.length ? `, batch ${Math.max(1, s.batches.length)} of ${Math.ceil((s.minionCount ?? s.minions.length) / batchCount(s.batchSize, s.minionCount ?? s.minions.length))}` : ''}
                           </span>
                         )}
                         {s.confirm && <span className="text-xs text-zinc-500 dark:text-zinc-400">· {s.confirmedBy ? `let go on by ${s.confirmedBy}` : 'asks first'}</span>}
@@ -223,7 +223,8 @@ export function RunbookRunPage() {
                       {s.error && <p className="mt-1 text-xs text-red-700 dark:text-red-400">{s.error}</p>}
                       {s.jid && !s.batches && <StepOutput key={s.jid} name={s.name} jid={s.jid} minions={s.minions ?? []} open={s.status === 'failed'} refresh={s.status === 'running' ? tick : 0} />}
                       {s.batches?.map((b, k) =>
-                        b.jid ? (
+                        // a batch with none of the minions you may see isn't shown
+                        b.jid && b.minions.length ? (
                           <div key={b.jid} className="mt-1">
                             <p className="text-xs text-zinc-600 dark:text-zinc-400">
                               Batch {k + 1}: {b.minions.join(', ')} ·{' '}

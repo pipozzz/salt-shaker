@@ -125,7 +125,7 @@ describe.each(testDialects)('runbooks (%s)', (dialect) => {
     // someone limited to web-02 sees the run with only that minion
     const seen = (await call(vic, 'GET', `/runbook-runs/${runId}`)).body.run as { startedBy: string; steps: StepState[] }
     expect(seen.startedBy).toBe('olga')
-    expect(seen.steps[0]).toMatchObject({ minions: ['web-02'], ok: 1, failed: [], missing: [] })
+    expect(seen.steps[0]).toMatchObject({ minions: ['web-02'], minionCount: 2, ok: 1, failed: [], missing: [] })
     expect(seen.steps[1]).toMatchObject({ minions: ['web-02'], ok: 0, failed: ['web-02'], missing: [] })
     const listed = (await call(vic, 'GET', '/runbook-runs')).body.runs as Array<{ steps: StepState[] }>
     expect(listed[0].steps[1].minions).toEqual(['web-02'])

@@ -62,12 +62,12 @@ describe('what a scoped user sees', () => {
     expect(visibleChange(null, change)).toBe(change)
     // web-01 ok, db-01 failed, db-02 no return
     const step = { name: 'restart', status: 'failed', minions: ['web-01', 'db-01', 'db-02'], ok: 1, failed: ['db-01'], missing: ['db-02'] }
-    expect(visibleStep(v, step)).toEqual({ name: 'restart', status: 'failed', minions: ['web-01'], ok: 1, failed: [], missing: [] })
+    expect(visibleStep(v, step)).toEqual({ name: 'restart', status: 'failed', minions: ['web-01'], minionCount: 3, ok: 1, failed: [], missing: [] })
     // batched: web-02 failed in the first batch, so web-01 never started
     const batched = { minions: ['db-01', 'web-02', 'web-01'], ok: 1, failed: ['web-02'], missing: [], notStarted: ['web-01'], batches: [{ jid: '3', minions: ['db-01', 'web-02'] }] }
-    expect(visibleStep(v, batched)).toEqual({ minions: ['web-02', 'web-01'], ok: 0, failed: ['web-02'], missing: [], notStarted: ['web-01'], batches: [{ jid: '3', minions: ['web-02'] }] })
+    expect(visibleStep(v, batched)).toEqual({ minions: ['web-02', 'web-01'], minionCount: 3, ok: 0, failed: ['web-02'], missing: [], notStarted: ['web-01'], batches: [{ jid: '3', minions: ['web-02'] }] })
     // a step that hasn't run yet has no count to narrow
-    expect(visibleStep(v, { minions: ['db-01', 'web-01'] })).toEqual({ minions: ['web-01'] })
+    expect(visibleStep(v, { minions: ['db-01', 'web-01'] })).toEqual({ minions: ['web-01'], minionCount: 2 })
   })
 
   it('keeps the jobs the master lists that ran on any of their minions, as recorded', async () => {

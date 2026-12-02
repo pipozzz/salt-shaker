@@ -151,6 +151,8 @@ export function visibleChange<C extends { minions: string[] | null; batches: Arr
 
 interface StepLike {
   minions?: string[]
+  /** how many minions the step runs on in all, when it lists only some of them */
+  minionCount?: number
   ok?: number
   failed?: string[]
   missing?: string[]
@@ -165,6 +167,8 @@ interface StepLike {
 export function visibleStep<S extends StepLike>(v: Visible, step: S): S {
   if (!v) return step
   const out: S = { ...step }
+  // a batched step's progress (batch 2 of 5) is counted on all its minions
+  if (step.minions) out.minionCount = step.minions.length
   for (const k of ['minions', 'failed', 'missing', 'notStarted'] as const) if (step[k]) out[k] = mineOf(v, step[k])
   if (step.batches) out.batches = visibleBatches(v, step.batches)
   if (step.ok !== undefined) {

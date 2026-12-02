@@ -803,6 +803,8 @@ export interface RunbookStepState extends ResolvedStep {
   status: 'waiting' | 'paused' | 'starting' | 'running' | 'done' | 'failed' | 'skipped'
   jid?: string | null
   minions?: string[]
+  /** how many minions it runs on in all, when minions lists only those you may see */
+  minionCount?: number
   ok?: number
   failed?: string[]
   missing?: string[]

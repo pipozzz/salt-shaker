@@ -225,6 +225,8 @@ export function ChangeDetailPage() {
           ) : (
             <ol className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800/70">
               {c.batches.map((b, i) => {
+                // a batch with none of the minions you may see isn't shown
+                if (!b.minions.length) return null
                 const failed = b.minions.filter((m) => outcome[m] === 'failed').length
                 const ok = b.minions.filter((m) => outcome[m] === 'ok').length
                 return (

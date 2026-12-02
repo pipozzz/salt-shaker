@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.46.1
+
+**Dependencies**
+
+- Updated better-auth and its passkey plugin to 1.7.29, `@simplewebauthn/browser` to 14, Hono to 4.13.23, React Router to 7.18.7 and lucide-react to 1.84, plus build and test tooling (Vite 8.4, Vitest 5.1.2, oxlint 1.95).
+
+**Development**
+
+- The history storage tests no longer fail once their dated events fall past the 30-day retention.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.46.0
 
 **Access**

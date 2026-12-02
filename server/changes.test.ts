@@ -52,7 +52,9 @@ describe.each(testDialects)('changes (%s)', (dialect) => {
       c.set('user', name ? { id: `u-${name}`, name, username: name, role } : null)
       await next()
     })
-    app.route('/api', changeRoutes({ db, schema, runner, notifier, audit, expand, approval }))
+    // vera may see only web-01 and web-03
+    const visibleTo = async (u: { name: string }) => (u.name === 'vera' ? new Set(['web-01', 'web-03']) : null)
+    app.route('/api', changeRoutes({ db, schema, runner, notifier, audit, expand, approval, visibleTo }))
     const call = async (user: string, method: string, path: string, body?: unknown) => {
       const res = await app.request(`/api${path}`, { method, headers: { 'x-user': user, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
       return { status: res.status, body: (await res.json()) as Record<string, unknown> }
@@ -104,6 +106,21 @@ describe.each(testDialects)('changes (%s)', (dialect) => {
     expect(row.error).toBe('2 minions failed (web-02, web-04); at most 1 allowed')
     expect(s.calls).toHaveLength(2)
     expect(s.sent).toEqual([`change: Change #${id} stopped: service.restart on web-*`])
+  })
+
+  it('shows a scoped user who changed what, naming only their minions', async () => {
+    const s = await setup()
+    const id = ((await s.call('olga:operator', 'POST', '/changes', { reason: 'restart', target: 'web-*', targetType: 'glob', fun: 'service.restart', arg: ['nginx'], batchSize: '2', maxFailures: 5 })).body.change as { id: number }).id
+    await s.runner.tick()
+    await s.returns('20261111000000000001', ['web-01', 'web-02'], ['web-02'])
+    await s.runner.tick()
+    const mine = await s.call('vera:operator', 'GET', `/changes/${id}`)
+    expect(mine.body.change).toMatchObject({ requestedBy: 'olga', fun: 'service.restart', minions: ['web-01', 'web-03'], batches: [{ minions: ['web-01'] }, { minions: ['web-03'] }] })
+    expect(mine.body.outcome).toEqual({ 'web-01': 'ok', 'web-03': 'running' })
+    const listed = (await s.call('vera:operator', 'GET', '/changes')).body.changes as Array<{ minions: string[] }>
+    expect(listed[0].minions).toEqual(['web-01', 'web-03'])
+    // the rest see every minion
+    expect((await s.call('olga:operator', 'GET', `/changes/${id}`)).body.outcome).toEqual({ 'web-01': 'ok', 'web-02': 'failed', 'web-03': 'running', 'web-04': 'running', 'web-05': 'waiting' })
   })
 
   it("needs another admin's approval for an operator's risky change", async () => {

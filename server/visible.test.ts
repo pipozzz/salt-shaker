@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { narrowRead, pick, refuseRead, visibleEvent, visibleList } from './visible'
+import { narrowRead, pick, refuseRead, visibleChange, visibleEvent, visibleList, visibleStep } from './visible'
 
 const v = new Set(['web-01', 'web-02'])
 const noJobs = async () => new Map<string, string[]>()
@@ -54,6 +54,20 @@ describe('what a scoped user sees', () => {
     expect(await narrowRead(v, { fun: 'key.list_all' }, keys, noJobs)).toEqual({ tag: 'k', data: { success: true, return: { minions: ['web-01'], minions_pre: [], minions_rejected: [], minions_denied: [], local: ['master.pem'] } } })
     const fingers = { tag: 'k', data: { return: { minions: { 'web-01': 'aa', 'db-01': 'bb' }, local: { 'master.pub': 'cc' } } } }
     expect(await narrowRead(v, { fun: 'key.finger' }, fingers, noJobs)).toEqual({ tag: 'k', data: { return: { minions: { 'web-01': 'aa' }, local: { 'master.pub': 'cc' } } } })
+  })
+
+  it('names only their minions in changes and runbook steps, counting the ones that went well', () => {
+    const change = { requestedBy: 'olga', minions: ['web-01', 'db-01', 'web-02'], batches: [{ jid: '1', minions: ['web-01', 'db-01'] }, { jid: '2', minions: ['web-02'] }] }
+    expect(visibleChange(v, change)).toEqual({ requestedBy: 'olga', minions: ['web-01', 'web-02'], batches: [{ jid: '1', minions: ['web-01'] }, { jid: '2', minions: ['web-02'] }] })
+    expect(visibleChange(null, change)).toBe(change)
+    // web-01 ok, db-01 failed, db-02 no return
+    const step = { name: 'restart', status: 'failed', minions: ['web-01', 'db-01', 'db-02'], ok: 1, failed: ['db-01'], missing: ['db-02'] }
+    expect(visibleStep(v, step)).toEqual({ name: 'restart', status: 'failed', minions: ['web-01'], ok: 1, failed: [], missing: [] })
+    // batched: web-02 failed in the first batch, so web-01 never started
+    const batched = { minions: ['db-01', 'web-02', 'web-01'], ok: 1, failed: ['web-02'], missing: [], notStarted: ['web-01'], batches: [{ jid: '3', minions: ['db-01', 'web-02'] }] }
+    expect(visibleStep(v, batched)).toEqual({ minions: ['web-02', 'web-01'], ok: 0, failed: ['web-02'], missing: [], notStarted: ['web-01'], batches: [{ jid: '3', minions: ['web-02'] }] })
+    // a step that hasn't run yet has no count to narrow
+    expect(visibleStep(v, { minions: ['db-01', 'web-01'] })).toEqual({ minions: ['web-01'] })
   })
 
   it('keeps the jobs the master lists that ran on any of their minions, as recorded', async () => {

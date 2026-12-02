@@ -1,8 +1,8 @@
 /*
  * What a scoped user sees. A user limited to some minions (see scope.ts) gets only those minions'
  * data back: their grains and status, job returns, compliance, updates and vulnerabilities, and
- * only the events about them. Who did what (the audit log, changes and runbook runs) isn't data
- * about a minion and stays as it is.
+ * only the events about them. Who did what (the audit log, changes and runbook runs) stays, but
+ * changes and runbook runs name only their minions.
  */
 
 /** The minions someone may see; null for the whole fleet. */
@@ -133,4 +133,44 @@ export async function narrowRead(v: ReadonlySet<string>, low: Record<string, unk
     default:
       return ret
   }
+}
+
+const mineOf = (v: ReadonlySet<string>, list: string[]) => list.filter((m) => v.has(m))
+
+/** A change or runbook step's batches, each listing only the visible minions. */
+const visibleBatches = <B extends { minions: string[] }>(v: ReadonlySet<string>, batches: B[]) => batches.map((b) => ({ ...b, minions: mineOf(v, b.minions) }))
+
+/**
+ * A change as a scoped user sees it: who asked for what and how it went stay, but it lists
+ * only their minions, in its target and in each batch.
+ */
+export function visibleChange<C extends { minions: string[] | null; batches: Array<{ minions: string[] }> }>(v: Visible, change: C): C {
+  if (!v) return change
+  return { ...change, minions: change.minions && mineOf(v, change.minions), batches: visibleBatches(v, change.batches) }
+}
+
+interface StepLike {
+  minions?: string[]
+  ok?: number
+  failed?: string[]
+  missing?: string[]
+  notStarted?: string[]
+  batches?: Array<{ minions: string[] }>
+}
+
+/**
+ * A runbook step as a scoped user sees it: only their minions, with the ones that went well
+ * counted among them.
+ */
+export function visibleStep<S extends StepLike>(v: Visible, step: S): S {
+  if (!v) return step
+  const out: S = { ...step }
+  for (const k of ['minions', 'failed', 'missing', 'notStarted'] as const) if (step[k]) out[k] = mineOf(v, step[k])
+  if (step.batches) out.batches = visibleBatches(v, step.batches)
+  if (step.ok !== undefined) {
+    // ok counts the minions that returned without failing: those that ran, less the rest
+    const ran = step.batches ? step.batches.flatMap((b) => b.minions) : (step.minions ?? []).filter((m) => !step.notStarted?.includes(m))
+    out.ok = mineOf(v, ran).length - (out.failed?.length ?? 0) - (out.missing?.length ?? 0)
+  }
+  return out
 }

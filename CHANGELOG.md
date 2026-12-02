@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.48.0
+
+**Changes**
+
+- **The Changes page loads older changes**: it shows the newest 100 changes, and **Load older** brings the ones before them; it used to show the newest 200 and nothing older. Changes waiting for approval are always listed under **Waiting for approval**, and counted on the Overview, however old they are; before, one that fell past the newest 200 disappeared from both. `GET /api/changes` takes `before=<id>` for older pages, and answers with `more` and `waiting`.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.47.0
 
 **Access**

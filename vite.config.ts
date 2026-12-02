@@ -13,7 +13,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     define: { __APP_VERSION__: JSON.stringify(version) },
     // unit tests only; e2e/ is Playwright and docs/ is its own project
-    test: { exclude: ['**/node_modules/**', 'e2e/**', 'docs/**', 'dist/**'] },
+    test: { exclude: ['**/node_modules/**', 'e2e/**', 'docs/**', 'dist/**'], setupFiles: ['scripts/test-days-ahead.ts'] },
     server: {
       proxy: {
         // the Salt Shaker server (npm run dev:server); without it the UI runs in direct mode

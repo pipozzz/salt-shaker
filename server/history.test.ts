@@ -98,10 +98,15 @@ describe.each(testDialects)('HistoryRecorder storage (%s)', (dialect) => {
   let opened: Awaited<ReturnType<typeof openTestDatabase>>
   let rec: HistoryRecorder
   beforeAll(async () => {
+    // the events above are from 2026-11-01, so the 30-day retention is counted from a little after
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-20T12:00:00Z') })
     opened = await openTestDatabase(dialect)
     rec = new HistoryRecorder(opened.db, opened.schema, { subscribe: () => () => undefined }, 30)
   })
-  afterAll(() => opened.close())
+  afterAll(() => {
+    vi.useRealTimers()
+    return opened.close()
+  })
 
   const jobs = (jid: string) => opened.db.select().from(opened.schema.job).where(eq(opened.schema.job.jid, jid))
   const returns = (jid: string) => opened.db.select().from(opened.schema.jobReturn).where(eq(opened.schema.jobReturn.jid, jid))

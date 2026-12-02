@@ -268,6 +268,9 @@ describe.each(testDialects)('HistoryRecorder storage (%s)', (dialect) => {
 })
 
 describe.each(testDialects)('HistoryRecorder catching up (%s)', (dialect) => {
+  // the jobs below ran on 2026-11-25, so the 30-day retention is counted from the day after
+  beforeAll(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-26T12:00:00Z') }))
+  afterAll(() => vi.useRealTimers())
   // shapes from salt-run jobs.list_jobs / jobs.list_job on Salt 3007
   const listed = (fun: string, extra: Record<string, unknown> = {}) => ({ Function: fun, Arguments: ['echo hi'], Target: 'web-*', 'Target-type': 'glob', User: 'root', ...extra })
   const detail = (jid: string, fun: string, result: Record<string, unknown>) => ({ jid, ...listed(fun), Minions: Object.keys(result), Result: result })

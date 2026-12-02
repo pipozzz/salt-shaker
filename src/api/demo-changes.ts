@@ -126,7 +126,10 @@ const audit = (fun: string, c: Change, args?: object) => recordDemoAudit({ usern
 
 export const demoChanges: typeof changes = {
   // newest first, like the server (the seeded ones aren't added in time order)
-  list: () => delay({ changes: [...list].sort((a, b) => b.requestedAt.localeCompare(a.requestedAt)).map((c) => ({ ...c, batches: [...c.batches] })), approval: 'risky' as const }),
+  list: (opts: { before?: number } = {}) => {
+    const all = [...list].sort((a, b) => b.requestedAt.localeCompare(a.requestedAt)).map((c) => ({ ...c, batches: [...c.batches] }))
+    return delay({ changes: opts.before ? [] : all, more: false, waiting: opts.before ? [] : all.filter((c) => c.status === 'pending'), approval: 'risky' as const })
+  },
   get: (id: number) => {
     const c = find(id)
     return c ? delay({ change: { ...c, batches: [...c.batches] }, outcome: outcome(c) }) : fail('Not found')

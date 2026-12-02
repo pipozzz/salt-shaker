@@ -27,8 +27,26 @@ export function ChangesPage() {
     return () => clearTimeout(t)
   }, [active, list.data])
 
-  const all = list.data?.changes ?? []
-  const waiting = all.filter((c) => c.status === 'pending')
+  // older pages hang off the oldest change they were loaded below; once that one is no longer on the
+  // first page (newer changes pushed it off), they would leave a gap, so they're dropped
+  const [olderPages, setOlderPages] = useState<{ below: number; rows: Change[]; more: boolean } | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const first = list.data?.changes ?? []
+  const older = olderPages && first.some((c) => c.id === olderPages.below) ? olderPages : null
+  const all = [...first, ...(older?.rows ?? [])]
+  const more = older ? older.more : !!list.data?.more
+  const waiting = list.data?.waiting ?? []
+  const loadMore = async () => {
+    const last = all[all.length - 1]
+    if (!api || !last) return
+    setLoadingMore(true)
+    try {
+      const res = await api.list({ before: last.id })
+      setOlderPages({ below: older?.below ?? last.id, rows: [...(older?.rows ?? []), ...res.changes], more: res.more })
+    } finally {
+      setLoadingMore(false)
+    }
+  }
   return (
     <>
       <PageHeader
@@ -65,6 +83,13 @@ export function ChangesPage() {
           </Empty>
         ) : (
           <ChangeList list={all} />
+        )}
+        {more && all.length > 0 && (
+          <div className="border-t border-zinc-100 p-3 text-center dark:border-zinc-800">
+            <Button size="sm" loading={loadingMore} onClick={loadMore}>
+              Load older
+            </Button>
+          </div>
         )}
       </Card>
     </>

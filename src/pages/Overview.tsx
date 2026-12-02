@@ -37,7 +37,8 @@ export function OverviewPage() {
   // the vulnerability report is the server's (or the demo's); live mode has none
   const vulns = useAsync(() => (mode === 'live' ? Promise.resolve(null) : vulnApi.report().catch(() => null)), [vulnApi, mode, refreshes])
   const changesApi = useChangesApi()
-  const changes = useAsync(() => (changesApi ? changesApi.list().then((r) => r.changes).catch(() => null) : Promise.resolve(null)), [changesApi, refreshes])
+  // what waits for approval, however old, and the newest changes
+  const changes = useAsync(() => (changesApi ? changesApi.list().then((r) => [...r.waiting.filter((w) => !r.changes.some((c) => c.id === w.id)), ...r.changes]).catch(() => null) : Promise.resolve(null)), [changesApi, refreshes])
   const trend = useAsync(() => (mode === 'live' ? Promise.resolve(null) : vulnApi.trend(90).catch(() => null)), [vulnApi, mode, refreshes])
 
   const o = overview({

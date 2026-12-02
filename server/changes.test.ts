@@ -123,6 +123,24 @@ describe.each(testDialects)('changes (%s)', (dialect) => {
     expect((await s.call('olga:operator', 'GET', `/changes/${id}`)).body.outcome).toEqual({ 'web-01': 'ok', 'web-02': 'failed', 'web-03': 'running', 'web-04': 'running', 'web-05': 'waiting' })
   })
 
+  it('lists changes a page at a time, with every one waiting for approval on the first', async () => {
+    const s = await setup('risky')
+    const make = (who: string) => s.call(who, 'POST', '/changes', { reason: 'r', target: 'web-01', targetType: 'glob', fun: 'service.restart', arg: ['nginx'], batchSize: '1', maxFailures: 0 })
+    const waiting = ((await make('olga:operator')).body.change as { id: number }).id
+    for (let i = 0; i < 4; i++) await make('ada:admin')
+    const ids = (r: { body: Record<string, unknown> }, k = 'changes') => (r.body[k] as Array<{ id: number }>).map((c) => c.id)
+    const first = await s.call('olga:operator', 'GET', '/changes?limit=2')
+    expect(ids(first)).toEqual([waiting + 4, waiting + 3])
+    expect(first.body.more).toBe(true)
+    expect(ids(first, 'waiting')).toEqual([waiting])
+    const second = await s.call('olga:operator', 'GET', `/changes?limit=2&before=${waiting + 3}`)
+    expect(ids(second)).toEqual([waiting + 2, waiting + 1])
+    expect(second.body).toMatchObject({ more: true, waiting: [] })
+    const last = await s.call('olga:operator', 'GET', `/changes?limit=2&before=${waiting + 1}`)
+    expect(ids(last)).toEqual([waiting])
+    expect(last.body.more).toBe(false)
+  })
+
   it("needs another admin's approval for an operator's risky change", async () => {
     const s = await setup('risky')
     const ping = await s.call('olga:operator', 'POST', '/changes', { reason: 'check', target: 'web-*', targetType: 'glob', fun: 'test.ping' })

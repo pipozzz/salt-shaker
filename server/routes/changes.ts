@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { and, desc, eq, inArray, lt } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { changeMessage, needsApproval, validBatchSize, type Batch, type ChangeRunner } from '../changes'
 import type { Db, Schema } from '../db'
@@ -20,6 +20,9 @@ interface Deps {
   /** the minions a user may see; null (or left out) for all */
   visibleTo?: (user: SessionUser) => Promise<Visible>
 }
+
+const CHANGES_PAGE = 100
+const CHANGES_MAX = 200
 
 /** Changes: batched rollouts, and the approvals the policy asks for. See server/changes.ts. */
 export function changeRoutes({ db, schema, runner, notifier, audit, expand, approval, visibleTo }: Deps) {
@@ -46,10 +49,16 @@ export function changeRoutes({ db, schema, runner, notifier, audit, expand, appr
     batches: JSON.parse(row.batches) as Batch[],
   })
 
+  // newest first, a page at a time; what waits for approval comes with the first page however old it is
   r.get('/changes', async (c) => {
-    const rows = await db.select().from(t).orderBy(desc(t.id)).limit(200)
+    const limit = Math.min(Math.max(Number(c.req.query('limit')) || CHANGES_PAGE, 1), CHANGES_MAX)
+    const before = Number(c.req.query('before'))
+    const older = Number.isInteger(before) && before > 0
+    const rows = await (older ? db.select().from(t).where(lt(t.id, before)) : db.select().from(t)).orderBy(desc(t.id)).limit(limit + 1)
+    const waiting = older ? [] : await db.select().from(t).where(eq(t.status, 'pending')).orderBy(desc(t.id))
     const visible = await seen(c)
-    return c.json({ changes: rows.map((row) => visibleChange(visible, view(row))), approval })
+    const shown = (list: typeof rows) => list.map((row) => visibleChange(visible, view(row)))
+    return c.json({ changes: shown(rows.slice(0, limit)), more: rows.length > limit, waiting: shown(waiting), approval })
   })
 
   r.get('/changes/:id', async (c) => {

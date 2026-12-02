@@ -686,7 +686,9 @@ export interface ChangeInput {
 }
 
 export const changes = {
-  list: () => request<{ changes: Change[]; approval: 'off' | 'risky' }>('/api/changes'),
+  /** newest first, a page at a time; the first page also brings every change waiting for approval */
+  list: (opts: { before?: number } = {}) =>
+    request<{ changes: Change[]; more: boolean; waiting: Change[]; approval: 'off' | 'risky' }>(`/api/changes${opts.before ? `?before=${opts.before}` : ''}`),
   get: (id: number) => request<{ change: Change; outcome: Record<string, MinionOutcome> }>(`/api/changes/${id}`),
   create: (c: ChangeInput) => send<{ change: Change }>('POST', '/api/changes', c),
   approve: (id: number, note?: string) => send('POST', `/api/changes/${id}/approve`, { note }),

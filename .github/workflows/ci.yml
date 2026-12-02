@@ -38,6 +38,8 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      # again with the clock a year ahead, so no test depends on today's date
+      - run: npm run test:later
       - run: npm run build
 
   # browser tests against the built UI in demo mode

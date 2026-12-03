@@ -2,7 +2,7 @@ import clsx from 'clsx'
 import { ArrowDown, ArrowUp, BookOpen, ChevronRight, Download, History, Pencil, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import type { Runbook, RunbookVersion } from '../api/server'
+import type { Runbook, RunbookRun, RunbookVersion } from '../api/server'
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Field, Input, Modal, PageHeader, Select, Spinner } from '../components/ui'
 import { download } from '../lib/export'
 import { relTime } from '../lib/format'
@@ -15,6 +15,26 @@ import { RunbookHooksCard } from './RunbookHooks'
 
 const stepText = (s: RunbookStep) => `${s.fun}${s.args ? ` ${s.args}` : ''} → ${s.targetType === 'glob' ? '' : `${s.targetType}:`}${s.target}`
 
+function RunList({ runs }: { runs: RunbookRun[] }) {
+  return (
+    <ul className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800/70">
+      {runs.map((r) => (
+        <li key={r.id}>
+          <Link to={`/runbooks/runs/${r.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 hover:bg-zinc-50 dark:hover:bg-zinc-900/60">
+            <span className="text-xs tabular-nums text-zinc-400">#{r.id}</span>
+            <span className="font-medium">{r.name}</span>
+            {r.status === 'running' && r.steps.some((st) => st.status === 'paused') ? <Badge tone="amber">waiting to go on</Badge> : <Badge tone={RUN_STATUS[r.status].tone}>{RUN_STATUS[r.status].label}</Badge>}
+            <span className="truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">{Object.entries(r.params).map(([k, v]) => `${k}=${v}`).join(' ')}</span>
+            <span className="ml-auto text-xs text-zinc-500 dark:text-zinc-400">
+              {r.startedBy} · {relTime(new Date(r.startedAt))}
+            </span>
+          </Link>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 /** Saved procedures of a few steps: run one with its values, follow it step by step. */
 export function RunbooksPage() {
   const api = useRunbooksApi()
@@ -22,6 +42,25 @@ export function RunbooksPage() {
   const [reloads, setReloads] = useState(0)
   const list = useAsync(() => (api ? api.list() : Promise.resolve(null)), [api, reloads])
   const runs = useAsync(() => (api ? api.runs() : Promise.resolve(null)), [api, reloads])
+  // older pages hang off the oldest run they were loaded below; once a reload no longer has that
+  // one on the first page (newer runs pushed it off), they would leave a gap, so they're dropped
+  const [olderPages, setOlderPages] = useState<{ below: number; rows: RunbookRun[]; more: boolean } | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const firstRuns = runs.data?.runs ?? []
+  const older = olderPages && firstRuns.some((r) => r.id === olderPages.below) ? olderPages : null
+  const allRuns = [...firstRuns, ...(older?.rows ?? [])]
+  const moreRuns = older ? older.more : !!runs.data?.more
+  const loadOlder = async () => {
+    const last = allRuns[allRuns.length - 1]
+    if (!api || !last) return
+    setLoadingMore(true)
+    try {
+      const res = await api.runs({ before: last.id })
+      setOlderPages({ below: older?.below ?? last.id, rows: [...(older?.rows ?? []), ...res.runs], more: res.more })
+    } finally {
+      setLoadingMore(false)
+    }
+  }
   const [editing, setEditing] = useState<Runbook | 'new' | null>(null)
   const [running, setRunning] = useState<Runbook | null>(null)
   const [removing, setRemoving] = useState<Runbook | null>(null)
@@ -115,26 +154,26 @@ export function RunbooksPage() {
 
       {canWrite && list.data && <RunbookHooksCard runbooks={list.data.runbooks} />}
 
+      {!!runs.data?.waiting.length && (
+        <Card className="mt-6">
+          <CardHeader title={`Waiting for someone (${runs.data.waiting.length})`} subtitle="Runs that wait for an admin's approval, or for whoever started them to let a step go on." />
+          <RunList runs={runs.data.waiting} />
+        </Card>
+      )}
+
       <Card className="mt-6">
         <CardHeader title="Recent runs" />
-        {runs.data && runs.data.runs.length > 0 ? (
-          <ul className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800/70">
-            {runs.data.runs.map((r) => (
-              <li key={r.id}>
-                <Link to={`/runbooks/runs/${r.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 hover:bg-zinc-50 dark:hover:bg-zinc-900/60">
-                  <span className="text-xs tabular-nums text-zinc-400">#{r.id}</span>
-                  <span className="font-medium">{r.name}</span>
-                  <Badge tone={RUN_STATUS[r.status].tone}>{RUN_STATUS[r.status].label}</Badge>
-                  <span className="truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">{Object.entries(r.params).map(([k, v]) => `${k}=${v}`).join(' ')}</span>
-                  <span className="ml-auto text-xs text-zinc-500 dark:text-zinc-400">
-                    {r.startedBy} · {relTime(new Date(r.startedAt))}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ul>
+        {allRuns.length > 0 ? (
+          <RunList runs={allRuns} />
         ) : (
           <p className="p-4 text-sm text-zinc-500 dark:text-zinc-400">{runs.loading ? 'Loading…' : 'Nothing has run yet.'}</p>
+        )}
+        {moreRuns && allRuns.length > 0 && (
+          <div className="border-t border-zinc-100 p-3 text-center dark:border-zinc-800">
+            <Button size="sm" loading={loadingMore} onClick={loadOlder}>
+              Load older
+            </Button>
+          </div>
         )}
       </Card>
 

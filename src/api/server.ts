@@ -889,7 +889,13 @@ export const runbooks = {
   /** an earlier version saved again as the newest */
   restore: (id: number, version: number) => send<{ runbook: Runbook }>('POST', `/api/runbooks/${id}/versions/${version}/restore`, {}),
   run: (id: number, params: Record<string, string>) => send<{ run: RunbookRun }>('POST', `/api/runbooks/${id}/run`, { params }),
-  runs: (runbookId?: number) => request<{ runs: RunbookRun[] }>(`/api/runbook-runs${runbookId ? `?runbook=${runbookId}` : ''}`),
+  /** newest first, a page at a time; the first page also brings every run that waits for someone */
+  runs: (opts: { runbook?: number; before?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (opts.runbook) p.set('runbook', String(opts.runbook))
+    if (opts.before) p.set('before', String(opts.before))
+    return request<{ runs: RunbookRun[]; more: boolean; waiting: RunbookRun[] }>(`/api/runbook-runs${p.size ? `?${p}` : ''}`)
+  },
   getRun: (id: number) => request<{ run: RunbookRun }>(`/api/runbook-runs/${id}`),
   act: (id: number, verb: 'stop' | 'approve' | 'reject') => send<{ run: RunbookRun }>('POST', `/api/runbook-runs/${id}/${verb}`, {}),
   /** lets a run that waits before a step go on */

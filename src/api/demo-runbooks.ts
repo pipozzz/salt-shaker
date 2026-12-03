@@ -319,7 +319,10 @@ export const demoRunbooks: typeof runbooks = {
     recordDemoAudit({ username: 'demo', client: 'console', fun: 'runbook.run', target: `#${r.run.id} ${rb.name}`, args: JSON.stringify(r.run.params), outcome: 'ok' })
     return delay({ run: copy(r.run) })
   },
-  runs: (runbookId) => delay({ runs: runs.filter((r) => !runbookId || r.runbookId === runbookId).map(copy) }),
+  runs: (opts = {}) => {
+    const all = opts.before ? [] : runs.filter((r) => !opts.runbook || r.runbookId === opts.runbook).map(copy)
+    return delay({ runs: all, more: false, waiting: all.filter((r) => r.status === 'pending' || r.steps.some((st) => st.status === 'paused')) })
+  },
   getRun: (id) => {
     const r = runs.find((x) => x.id === id)
     return r ? delay({ run: copy(r) }) : fail('Not found')

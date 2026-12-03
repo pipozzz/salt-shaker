@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, lt } from 'drizzle-orm'
 import { Hono, type Context } from 'hono'
 import { continuedSteps, continueFrom, MAX_IMPORT, mayRun, readRunbook, resolveRunbook, type ResolvedStep, type RunbookInput, type RunbookParam, type RunbookStep } from '../src/lib/runbook'
 import { batchCount } from '../src/lib/batch'
@@ -291,6 +291,8 @@ export class RunbookRunner {
 
 const view = (r: Schema['runbook']['$inferSelect']) => ({ ...r, params: JSON.parse(r.params) as RunbookParam[], steps: JSON.parse(r.steps) as RunbookStep[], runners: JSON.parse(r.runners || '[]') as string[] })
 const NOT_YOURS = 'Only admins and the operators it names run this runbook'
+const RUNS_PAGE = 50
+const RUNS_MAX = 200
 const runView = (r: RunRow) => ({ ...r, params: JSON.parse(r.params) as Record<string, string>, steps: JSON.parse(r.steps) as StepState[] })
 /** A run as a scoped user sees it: every step lists only their minions. */
 const visibleRun = (v: Visible, run: ReturnType<typeof runView>) => (v ? { ...run, steps: run.steps.map((s) => visibleStep(v, s)) } : run)
@@ -531,12 +533,25 @@ export function runbookRoutes(d: RouteDeps) {
     return c.json({ run: runView(started.run) }, 201)
   })
 
+  // newest first, a page at a time; the first page also brings every run that waits for someone
+  // (for approval, or before a step that asks first), however old it is
   r.get('/runbook-runs', async (c) => {
     const id = Number(c.req.query('runbook'))
-    const q = d.db.select().from(runs)
-    const rows = await (Number.isInteger(id) && id > 0 ? q.where(eq(runs.runbookId, id)) : q).orderBy(desc(runs.id)).limit(50)
+    const before = Number(c.req.query('before'))
+    const older = Number.isInteger(before) && before > 0
+    const limit = Math.min(Math.max(Number(c.req.query('limit')) || RUNS_PAGE, 1), RUNS_MAX)
+    const ofRunbook = Number.isInteger(id) && id > 0 ? eq(runs.runbookId, id) : undefined
+    const rows = await d.db
+      .select()
+      .from(runs)
+      .where(and(ofRunbook, older ? lt(runs.id, before) : undefined))
+      .orderBy(desc(runs.id))
+      .limit(limit + 1)
+    const open = older ? [] : await d.db.select().from(runs).where(and(ofRunbook, inArray(runs.status, ['pending', 'running']))).orderBy(desc(runs.id))
     const visible = await seen(c)
-    return c.json({ runs: rows.map((row) => visibleRun(visible, runView(row))) })
+    const shown = (list: RunRow[]) => list.map((row) => visibleRun(visible, runView(row)))
+    const waiting = shown(open).filter((run) => run.status === 'pending' || run.steps.some((st) => st.status === 'paused'))
+    return c.json({ runs: shown(rows.slice(0, limit)), more: rows.length > limit, waiting })
   })
 
   r.get('/runbook-runs/:id', async (c) => {

@@ -365,6 +365,33 @@ describe.each(testDialects)('runbooks (%s)', (dialect) => {
     expect((await run(none)).error).toBe('Check config: No minion matched the target')
   })
 
+  it('lists runs a page at a time, with every one that waits for someone on the first', async () => {
+    const { call, returns, runner } = await setup('risky')
+    const id = ((await call(ada, 'POST', '/runbooks', restart)).body.runbook as { id: number }).id
+    const asks = ((await call(ada, 'POST', '/runbooks', { ...restart, name: 'Asks first', steps: [restart.steps[0], { ...restart.steps[1], confirm: true }] })).body.runbook as { id: number }).id
+    // olga's waits for approval; ada's waits before its second step
+    const pending = ((await call(olga, 'POST', `/runbooks/${id}/run`, { params: { host: 'web-01' } })).body.run as { id: number }).id
+    const paused = ((await call(ada, 'POST', `/runbooks/${asks}/run`, { params: { host: 'web-02' } })).body.run as { id: number }).id
+    await runner.tick()
+    await returns('j1', [['web-02', true]])
+    await runner.tick()
+    await runner.tick()
+    for (let i = 0; i < 3; i++) await call(ada, 'POST', `/runbooks/${id}/run`, { params: { host: 'nowhere' } })
+    const ids = (r: { body: Record<string, unknown> }, k = 'runs') => (r.body[k] as Array<{ id: number }>).map((x) => x.id)
+    const first = await call(ada, 'GET', '/runbook-runs?limit=2')
+    expect(ids(first)).toEqual([paused + 3, paused + 2])
+    expect(first.body.more).toBe(true)
+    expect(ids(first, 'waiting')).toEqual([paused, pending])
+    const next = await call(ada, 'GET', `/runbook-runs?limit=2&before=${paused + 2}`)
+    expect(ids(next)).toEqual([paused + 1, paused])
+    expect(next.body).toMatchObject({ more: true, waiting: [] })
+    const last = await call(ada, 'GET', `/runbook-runs?limit=2&before=${paused}`)
+    expect(ids(last)).toEqual([pending])
+    expect(last.body.more).toBe(false)
+    // and for one runbook
+    expect(ids(await call(ada, 'GET', `/runbook-runs?runbook=${asks}`), 'waiting')).toEqual([paused])
+  })
+
   it("with approval on, an operator's risky run waits for another admin, then runs as approved", async () => {
     const { call, calls, run, emitted, audited } = await setup('risky')
     const id = ((await call(ada, 'POST', '/runbooks', restart)).body.runbook as { id: number }).id

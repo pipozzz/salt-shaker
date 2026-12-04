@@ -71,10 +71,11 @@ export function RunPage() {
   // batched rollouts and approvals go through a change (the server's, or the demo's)
   const changesApi = useChangesApi()
   const needsApproval = useNeedsApproval()(fun.trim(), args)
-  const [batched, setBatched] = useState(false)
-  const [batchSize, setBatchSize] = useState('25%')
-  const [maxFailures, setMaxFailures] = useState(0)
-  const [reason, setReason] = useState('')
+  // a change run again comes with its batches, failures allowed and reason
+  const [batched, setBatched] = useState(!!params.get('batch'))
+  const [batchSize, setBatchSize] = useState(params.get('batch') || '25%')
+  const [maxFailures, setMaxFailures] = useState(Math.max(0, Number(params.get('max_failures')) || 0))
+  const [reason, setReason] = useState(params.get('reason') ?? '')
   const asChange = !!changesApi && (batched || needsApproval)
 
   const [confirming, setConfirming] = useState(false)

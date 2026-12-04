@@ -1,7 +1,7 @@
 import clsx from 'clsx'
-import { ArrowLeft, Check, CircleSlash, GitPullRequestArrow, RefreshCw, Square, X } from 'lucide-react'
+import { ArrowLeft, Check, CircleSlash, GitPullRequestArrow, Play, RefreshCw, RotateCcw, Square, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import type { Change, MinionOutcome } from '../api/server'
 import { formatArgs } from '../api/salt'
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Modal, PageHeader, Spinner } from '../components/ui'
@@ -9,10 +9,12 @@ import { WindowNotice } from '../components/Windows'
 import { CHANGE_STATUS, changeTarget, useChangesApi } from '../lib/changes'
 import { relTime } from '../lib/format'
 import { useAsync } from '../lib/hooks'
-import { useSession } from '../lib/session'
+import { useCan, useSession } from '../lib/session'
 
 const ACTIVE = ['pending', 'queued', 'running']
-const callText = (c: Change) => `${c.fun} ${formatArgs([...c.args.arg, ...(Object.keys(c.args.kwarg).length ? [{ __kwarg__: true, ...c.args.kwarg }] : [])])}`.trim()
+const argsText = (c: Change) => formatArgs([...c.args.arg, ...(Object.keys(c.args.kwarg).length ? [{ __kwarg__: true, ...c.args.kwarg }] : [])])
+const callText = (c: Change) => `${c.fun} ${argsText(c)}`.trim()
+const FINISHED = ['done', 'stopped', 'failed', 'rejected']
 
 /** Every change: what waits for approval, what's rolling out, and what ran before. */
 export function ChangesPage() {
@@ -139,6 +141,8 @@ export function ChangeDetailPage() {
   const id = Number(useParams().id)
   const api = useChangesApi()
   const { session } = useSession()
+  const can = useCan()
+  const navigate = useNavigate()
   const [reloads, setReloads] = useState(0)
   const { data, error, loading } = useAsync(() => (api ? api.get(id) : Promise.reject(new Error('Changes need the server'))), [api, id, reloads])
   const c = data?.change
@@ -175,6 +179,20 @@ export function ChangeDetailPage() {
   const outcome = data.outcome
   const counts = Object.values(outcome).reduce<Record<MinionOutcome, number>>((n, o) => ({ ...n, [o]: n[o] + 1 }), { ok: 0, failed: 0, running: 0, waiting: 0 })
   const s = CHANGE_STATUS[c.status]
+  // run it again from Run, as a change with the same batches; on everything, or on the minions it didn't get through
+  const canRerun = FINISHED.includes(c.status) && can('local', c.fun)
+  const left = c.status === 'stopped' || c.status === 'failed' ? Object.keys(outcome).filter((m) => outcome[m] !== 'ok').sort() : []
+  const rerun = (minions?: string[]) =>
+    navigate(
+      `/run?${new URLSearchParams({
+        tgt: minions ? minions.join(',') : c.target,
+        tgt_type: minions ? 'list' : c.targetType,
+        fun: c.fun,
+        args: argsText(c),
+        ...(c.batchSize ? { batch: c.batchSize, max_failures: String(c.maxFailures) } : {}),
+        reason: minions ? `Retry of change #${c.id}: ${c.reason}` : c.reason,
+      })}`,
+    )
 
   return (
     <>
@@ -195,6 +213,16 @@ export function ChangeDetailPage() {
                   Reject…
                 </Button>
               </>
+            )}
+            {canRerun && left.length > 0 && (
+              <Button icon={<RotateCcw className="size-4" />} onClick={() => rerun(left)} title={`Opens Run with the same call on the ${left.length === 1 ? 'minion' : 'minions'} that failed or weren't reached: ${left.join(', ')}`}>
+                Retry on {left.length}
+              </Button>
+            )}
+            {canRerun && (
+              <Button icon={<Play className="size-4" />} onClick={() => rerun()} title="Opens Run with the same call, target and batches">
+                Run again
+              </Button>
             )}
             {canStop && (
               <Button variant="danger" icon={<Square className="size-4" />} loading={busy === 'stop'} onClick={() => act('stop', () => api!.stop(c.id))}>

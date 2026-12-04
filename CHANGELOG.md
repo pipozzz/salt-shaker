@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.49.0
+
+**Runbooks**
+
+- **Runs that wait for someone have their own card, and older runs load**: on Runbooks, **Waiting for someone** lists every run waiting for an admin's approval or for a step to go on, however old it is; a paused run is marked "waiting to go on". **Recent runs** shows the newest 50 and **Load older** brings the ones before them; it used to show the newest 50 and nothing older. `GET /api/runbook-runs` takes `before=<id>` for older pages, and answers with `more` and `waiting`.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.48.0
 
 **Changes**

@@ -1,13 +1,14 @@
-import { ArrowLeft, Cpu, Database, HardDrive, History, Network, Pencil, Play, Search, StickyNote, Terminal } from 'lucide-react'
+import { ArrowLeft, Cpu, Database, HardDrive, History, Network, Package, Pencil, Play, Search, StickyNote, Terminal } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { demoOverview } from '../api/demo-overview'
 import { formatArgs } from '../api/salt'
 import { history, minionOutcome, parseStoredArgs, type MinionJob } from '../api/server'
 import type { Grains } from '../api/types'
 import { JsonView } from '../components/JsonView'
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Input, Spinner, StatusDot, Tabs, type Tone } from '../components/ui'
 import { useAsync } from '../lib/hooks'
-import { useSalt, useSession } from '../lib/session'
+import { useCan, useSalt, useSession } from '../lib/session'
 import { useMinionNotes } from '../lib/notes'
 import { OsIcon } from './Minions'
 import { fmtMem, funTone, relTime } from '../lib/format'
@@ -46,6 +47,15 @@ export function MinionDetailPage() {
   const filtered = (obj: Record<string, unknown> | undefined) =>
     obj && filter ? Object.fromEntries(Object.entries(obj).filter(([k, v]) => k.includes(filter) || JSON.stringify(v).includes(filter))) : obj
 
+  // what the last patch scan found on it; the server records scans (the demo has its own), live mode doesn't
+  const mode = session?.mode
+  const can = useCan()
+  const updates = useAsync(
+    () => (mode === 'server' ? history.minionUpdates() : mode === 'demo' ? demoOverview.updates() : Promise.resolve(null)).then((r) => r?.minions[id] ?? null).catch(() => null),
+    [mode, id],
+  )
+  const pending = updates.data?.packages ?? 0
+
   const run = (fun: string, args = '') => navigate(`/run?tgt=${encodeURIComponent(id)}&tgt_type=list&fun=${encodeURIComponent(fun)}&args=${encodeURIComponent(args)}`)
 
   return (
@@ -69,6 +79,19 @@ export function MinionDetailPage() {
           <Button icon={<Play className="size-4" />} onClick={() => run('state.apply', 'test=True')}>
             Dry-run highstate
           </Button>
+          {can('local', 'pkg.upgrade') && (
+            <Button
+              icon={<Package className="size-4" />}
+              onClick={() => run('pkg.upgrade')}
+              title={
+                updates.data
+                  ? `The last scan, ${relTime(new Date(updates.data.checkedAt))}, found ${pending ? `${pending} ${pending === 1 ? 'package' : 'packages'}` : 'nothing'} to upgrade. Opens Run with pkg.upgrade on this minion.`
+                  : 'Opens Run with pkg.upgrade on this minion: it upgrades every package that has an upgrade.'
+              }
+            >
+              {pending ? `Upgrade ${pending} ${pending === 1 ? 'package' : 'packages'}` : 'Upgrade packages'}
+            </Button>
+          )}
           <Button icon={<Database className="size-4" />} onClick={() => navigate(`/query?${new URLSearchParams({ tgt: id, tgt_type: 'list' })}`)} title="Ask this minion a question in SQL with osquery">
             Query
           </Button>

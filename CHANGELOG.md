@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.51.0
+
+**Minions**
+
+- **Upgrade a minion's packages from its page**: a minion's page has an **Upgrade packages** button, for those who may run `pkg.upgrade`. It opens Run with `pkg.upgrade` on that minion, so Run's confirmation, an admin's approval when the policy asks for it, and **Roll out in batches** apply. Once a patch scan reached the minion, the button says how many packages it found, and its tooltip says when.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.50.0
 
 **Overview**

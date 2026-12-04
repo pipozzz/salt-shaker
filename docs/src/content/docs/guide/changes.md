@@ -18,6 +18,8 @@ On [Run](/salt-shaker/guide/run/), tick **Roll out in batches**, then:
 
 The change's page shows its batches with links to their jobs, and every minion as *ok*, *failed*, *running* or *waiting*. **Stop** keeps it from starting more batches (the requester or an admin can); a batch that's running finishes.
 
+Once a change has ended, **Run again** opens Run with the same call, target, batch size, failures allowed and reason, to look over and start as a new change. After a rollout stopped or failed, **Retry on N** does the same on only the minions it didn't get through: those that failed and those it never reached. Both are shown to those who may run the function.
+
 ## Approvals
 
 With `APPROVAL_REQUIRED=risky` in the [configuration](/salt-shaker/reference/configuration/), an operator can't run a command that changes minions directly (states that aren't dry runs, `cmd.*`, package and service changes, reboots…). On Run, the button says **Request approval**: it creates a change that waits. Calling salt-api through Salt Shaker any other way is refused the same way.

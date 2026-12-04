@@ -763,6 +763,16 @@ test('a command rolls out in batches from Run, and stops when a minion fails', a
   await expect(page.getByText('stopped', { exact: true })).toBeVisible()
   await expect(page.getByText('1 minion failed (web-02); at most 0 allowed')).toBeVisible()
   await expect(page.getByText('1 ok · 1 failed')).toBeVisible()
+
+  // from there, the same call again on the minion it didn't get through, with the same batches
+  await page.getByRole('button', { name: 'Retry on 1' }).click()
+  await expect(page).toHaveURL(/\/run\?/)
+  await expect(page.getByRole('textbox', { name: /^Target/ })).toHaveValue('web-02')
+  await expect(page.getByLabel('Function')).toHaveValue('service.restart')
+  await expect(page.getByLabel('Arguments')).toHaveValue('nginx')
+  await expect(page.getByLabel('Roll out in batches')).toBeChecked()
+  await expect(page.getByLabel('Batch size')).toHaveValue('1')
+  await expect(page.getByLabel('Why')).toHaveValue(/^Retry of change #\d+: Restart nginx$/)
 })
 
 test("an operator's change waits for an admin's approval", async ({ page }) => {

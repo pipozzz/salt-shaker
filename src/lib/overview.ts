@@ -1,4 +1,4 @@
-import type { Change, HistoryJob, MinionCompliance, MinionUpdates, VulnAccepted, VulnMinion, VulnSummary } from '../api/server'
+import type { Change, HistoryJob, RunbookRun, MinionCompliance, MinionUpdates, VulnAccepted, VulnMinion, VulnSummary } from '../api/server'
 import type { KeyList } from '../api/types'
 
 /*
@@ -20,6 +20,10 @@ export interface OverviewInput {
   /** changes, newest first, and whether this user decides approvals (admins) */
   changes?: Change[] | null
   approver?: boolean
+  /** runbook runs: every one that waits for someone, and the newest */
+  runs?: RunbookRun[] | null
+  /** who's looking, to tell them which paused runs are theirs to go on with */
+  me?: string | null
 }
 
 export type AttentionLevel = 'critical' | 'warning' | 'info'
@@ -141,6 +145,20 @@ export function overview(i: OverviewInput): Overview {
       add({ id: 'approvals', level: 'warning', title: `${plural(waiting.length, 'change')} waiting for approval`, detail: waiting.map((c) => `#${c.id} ${c.fun} by ${c.requestedBy}`).join(', '), to: '/changes', action: 'Review' })
     for (const c of i.changes.filter((c) => (c.status === 'stopped' || c.status === 'failed') && c.finishedAt && i.now - Date.parse(c.finishedAt) < DAY && !(c.error ?? '').startsWith('Stopped by')))
       add({ id: `change-${c.id}`, level: 'critical', title: `Change #${c.id} ${c.status}: ${c.fun} on ${c.target}`, detail: c.error ?? undefined, to: `/changes/${c.id}`, action: 'See it' })
+  }
+
+  // runbook runs: what waits for an approver or for whoever started it, and runs that failed in the last day
+  if (i.runs) {
+    const waiting = i.runs.filter((r) => r.status === 'pending' && r.startedBy !== i.me)
+    if (waiting.length && i.approver)
+      add({ id: 'run-approvals', level: 'warning', title: `${plural(waiting.length, 'runbook run')} waiting for approval`, detail: waiting.map((r) => `#${r.id} ${r.name} by ${r.startedBy}`).join(', '), to: '/runbooks', action: 'Review' })
+    for (const r of i.runs) {
+      const step = r.status === 'running' && r.steps[r.cursor]?.status === 'paused' ? r.steps[r.cursor] : null
+      if (step && (i.approver || r.startedBy === i.me))
+        add({ id: `run-${r.id}`, level: 'warning', title: `Runbook run #${r.id} ${r.name} waits to go on`, detail: `Step ${r.cursor + 1}, ${step.name}, started by ${r.startedBy}`, to: `/runbooks/runs/${r.id}`, action: 'See it' })
+      else if ((r.status === 'stopped' || r.status === 'failed') && r.finishedAt && i.now - Date.parse(r.finishedAt) < DAY && !(r.error ?? '').startsWith('Stopped by'))
+        add({ id: `run-${r.id}`, level: 'critical', title: `Runbook run #${r.id} ${r.name} ${r.status}`, detail: r.error ?? undefined, to: `/runbooks/runs/${r.id}`, action: 'See it' })
+    }
   }
 
   attention.sort((a, b) => LEVEL[a.level] - LEVEL[b.level])

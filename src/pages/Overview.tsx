@@ -13,6 +13,7 @@ import { overview, type AttentionItem, type AttentionLevel } from '../lib/overvi
 import { useSalt, useSession } from '../lib/session'
 import { useVulnApi } from '../lib/vulnapi'
 import { useChangesApi } from '../lib/changes'
+import { useRunbookRole, useRunbooksApi } from '../lib/runbooks'
 
 /** How the fleet is doing, and what needs someone's attention, worst first. */
 export function OverviewPage() {
@@ -39,6 +40,10 @@ export function OverviewPage() {
   const changesApi = useChangesApi()
   // what waits for approval, however old, and the newest changes
   const changes = useAsync(() => (changesApi ? changesApi.list().then((r) => [...r.waiting.filter((w) => !r.changes.some((c) => c.id === w.id)), ...r.changes]).catch(() => null) : Promise.resolve(null)), [changesApi, refreshes])
+  const runbooksApi = useRunbooksApi()
+  const { me } = useRunbookRole()
+  // runs that wait for someone, however old, and the newest
+  const runs = useAsync(() => (runbooksApi ? runbooksApi.runs().then((r) => [...r.waiting.filter((w) => !r.runs.some((x) => x.id === w.id)), ...r.runs]).catch(() => null) : Promise.resolve(null)), [runbooksApi, refreshes])
   const trend = useAsync(() => (mode === 'live' ? Promise.resolve(null) : vulnApi.trend(90).catch(() => null)), [vulnApi, mode, refreshes])
 
   const o = overview({
@@ -51,6 +56,8 @@ export function OverviewPage() {
     failedJobs: failed.data ?? null,
     changes: changes.data ?? null,
     approver: mode === 'demo' || session?.eauth === 'admin',
+    runs: runs.data ?? null,
+    me,
   })
   const loading = keys.loading || compliance.loading || updates.loading || failed.loading || vulns.loading
   const minionsDown = o.minions.down ?? 0

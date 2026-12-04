@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Change, HistoryJob, VulnMinion, VulnSummary } from '../api/server'
+import type { Change, HistoryJob, RunbookRun, VulnMinion, VulnSummary } from '../api/server'
 import { overview, type OverviewInput } from './overview'
 
 const NOW = Date.UTC(2026, 10, 11, 12)
@@ -104,5 +104,26 @@ describe('overview', () => {
       ['warning', '1 change waiting for approval', '/changes'],
     ])
     expect(overview({ ...base, changes, approver: false }).attention.map((a) => a.id)).toEqual(['change-2'])
+  })
+
+  it('asks admins to approve runbook runs, tells whoever may go on with a paused one, and says when one failed', () => {
+    const step = (status: RunbookRun['steps'][number]['status'], name = 'Restart') => ({ name, fun: 'service.restart', target: 'web-01', targetType: 'glob', arg: [], kwarg: {}, continueOnFailure: false, status, jid: null, minions: [], failed: [], missing: [] }) as unknown as RunbookRun['steps'][number]
+    const run = (id: number, status: RunbookRun['status'], extra: Partial<RunbookRun> = {}): RunbookRun => ({ id, runbookId: 1, name: 'Restart a service', params: {}, steps: [step('done', 'Check'), step('waiting')], cursor: 0, status, startedBy: 'olga', startedById: 'u', decidedBy: null, startedAt: ago(3), finishedAt: null, error: null, ...extra })
+    const runs = [
+      run(5, 'pending'),
+      run(4, 'pending', { startedBy: 'ada' }),
+      run(3, 'running', { cursor: 1, steps: [step('done', 'Check'), step('paused')] }),
+      run(2, 'failed', { finishedAt: ago(2), error: 'Restart failed on web-01' }),
+      run(1, 'stopped', { finishedAt: ago(1), error: 'Stopped by olga' }),
+    ]
+    // ada is an admin: she decides olga's run, not her own, and may let olga's go on
+    expect(overview({ ...base, runs, approver: true, me: 'ada' }).attention.map((a) => [a.level, a.title, a.detail, a.to])).toEqual([
+      ['critical', 'Runbook run #2 Restart a service failed', 'Restart failed on web-01', '/runbooks/runs/2'],
+      ['warning', '1 runbook run waiting for approval', '#5 Restart a service by olga', '/runbooks'],
+      ['warning', 'Runbook run #3 Restart a service waits to go on', 'Step 2, Restart, started by olga', '/runbooks/runs/3'],
+    ])
+    // olga, an operator, sees her own paused run and the failure, not the approvals
+    expect(overview({ ...base, runs, approver: false, me: 'olga' }).attention.map((a) => a.id)).toEqual(['run-2', 'run-3'])
+    expect(overview({ ...base, runs, approver: false, me: 'bob' }).attention.map((a) => a.id)).toEqual(['run-2'])
   })
 })

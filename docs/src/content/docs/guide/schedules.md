@@ -47,7 +47,7 @@ Removing a window frees the schedules that waited for it; they run on their cron
 
 ## Notifications
 
-**Notifications** sends alerts to chat webhooks and by email. Each channel picks which events it gets:
+**Notifications** sends alerts to chat webhooks, by email and as [browser notifications](#browser-notifications). Each channel, and each browser, picks which events it gets:
 
 | Event | When |
 | --- | --- |
@@ -90,6 +90,16 @@ There are four formats:
   "at": "2026-11-01T19:25:33.211Z"
 }
 ```
+
+### Browser notifications
+
+Admins can get alerts as notifications from their browser, on a computer or a phone, even with Salt Shaker closed. Under **Browser notifications**, tick the events and click **Turn on in this browser**; the browser asks once whether to allow notifications. **Test** sends one, and **Turn off** stops them. Every admin's other browsers are listed below, with a button to stop notifications to one, for example a lost laptop. Clicking a notification opens the page it is about.
+
+- Browsers only offer notifications on a secure page, so Salt Shaker must be served over https (`PUBLIC_URL`), or opened on `localhost`.
+- On iPhone and iPad (iOS 16.4 or newer), add Salt Shaker to the Home Screen first (Share → **Add to Home Screen**), open it from there and turn notifications on in it.
+- The server sends them through the browser's push service (Google's for Chrome and Edge, Mozilla's for Firefox, Apple's for Safari), so it needs to reach the internet over https. The messages are encrypted for the browser; the push service can't read them.
+- The server makes its own key pair (VAPID) on first use and keeps it in the database. Browsers that unsubscribe or that the push service forgets are removed the next time something is sent to them.
+- Only admins can turn them on, like the other channels, since the alerts are about the whole fleet. When someone stops being an admin, their browsers stop getting them.
 
 ### Email
 

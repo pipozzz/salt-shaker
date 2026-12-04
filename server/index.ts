@@ -27,6 +27,7 @@ import { PresenceWatcher } from './presence'
 import { systemStatus } from './system'
 import { OsvClient, VulnService } from './vulns'
 import { automationRoutes } from './routes/automation'
+import { pushRoutes } from './routes/push'
 import { targetRoutes } from './routes/targets'
 import { noteRoutes } from './routes/notes'
 import { queryRoutes } from './routes/queries'
@@ -634,6 +635,7 @@ app.route('/api', minionRoutes({ db, schema, collector: minions, salt, visibleTo
 app.route('/api', seenRoutes({ db, schema, checking: config.presenceMinutes > 0, visibleTo }))
 app.route('/api', changeRoutes({ db, schema, runner: changeRunner, notifier, audit, expand: expandTarget, approval: config.approval, visibleTo }))
 app.route('/api', vulnRoutes({ vulns, audit, visibleTo }))
+app.route('/api', pushRoutes({ db, schema, notifier, audit }))
 app.route('/api', automationRoutes({ db, schema, scheduler, notifier, audit }))
 
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404))

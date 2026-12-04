@@ -1,9 +1,10 @@
 import { createHmac, randomBytes } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { and, eq, or, isNull } from 'drizzle-orm'
 import type { Db, Schema } from './db'
 import type { JobRet } from './history'
 import { mailFor, readRecipients, type SendMail } from './mail'
 import { jobFailedMessage, pendingKeyMessage, type Message } from './summaries'
+import { loadVapidKeys, pushPayload, sendPush, vapidSubject, type VapidKeys } from './webpush'
 
 export const EVENTS = {
   drift: 'A scheduled compliance check found drift or errors',
@@ -85,6 +86,7 @@ export class Notifier {
   private pendingSeen = new Map<string, number>()
   /** sends email channels' messages; null when SMTP_URL isn't set */
   mail: SendMail | null = null
+  private vapid: Promise<VapidKeys> | null = null
 
   constructor(db: Db, schema: Schema, publicUrl: string) {
     this.db = db
@@ -92,15 +94,62 @@ export class Notifier {
     this.publicUrl = publicUrl
   }
 
-  /** Sends to every enabled channel subscribed to the event; never throws. */
+  /** Sends to every enabled channel and every browser subscribed to the event; never throws. */
   async emit(event: NotifyEvent, msg: Message) {
     const t = this.schema.notificationChannel
     const channels = await this.db.select().from(t).where(eq(t.enabled, true))
-    await Promise.all(
-      channels
-        .filter((ch) => (JSON.parse(ch.events) as string[]).includes(event))
-        .map((ch) => this.send(ch.id, ch.kind, ch.url, event, msg, ch.secret)),
-    )
+    await Promise.all([
+      ...channels.filter((ch) => (JSON.parse(ch.events) as string[]).includes(event)).map((ch) => this.send(ch.id, ch.kind, ch.url, event, msg, ch.secret)),
+      this.pushAll(event, msg).catch((e) => console.warn(`notify: web push failed: ${e instanceof Error ? e.message : e}`)),
+    ])
+  }
+
+  /** The server's VAPID keys, for browsers to subscribe with. */
+  vapidKeys() {
+    this.vapid ??= loadVapidKeys(this.db, this.schema).catch((e) => {
+      this.vapid = null
+      throw e
+    })
+    return this.vapid
+  }
+
+  /** Browsers of admins (the messages are about the whole fleet) that picked the event. */
+  private async pushAll(event: NotifyEvent, msg: Message) {
+    const p = this.schema.pushSubscription
+    const u = this.schema.user
+    const subs = await this.db
+      .select({ id: p.id, endpoint: p.endpoint, p256dh: p.p256dh, auth: p.auth, events: p.events })
+      .from(p)
+      .innerJoin(u, eq(u.id, p.userId))
+      .where(and(eq(u.role, 'admin'), or(isNull(u.banned), eq(u.banned, false))))
+    const picked = subs.filter((s) => (JSON.parse(s.events) as string[]).includes(event))
+    if (picked.length) await Promise.all(picked.map((s) => this.push(s, msg)))
+  }
+
+  /**
+   * Pushes one message to one browser and records the outcome; a subscription the push service
+   * no longer knows (the browser unsubscribed, or it expired) is deleted. Returns the error, if any.
+   */
+  async push(sub: { id: number; endpoint: string; p256dh: string; auth: string }, msg: Message): Promise<string | null> {
+    const p = this.schema.pushSubscription
+    let error: string | null = null
+    try {
+      const out = await sendPush(sub, pushPayload(msg, this.publicUrl), await this.vapidKeys(), vapidSubject(this.publicUrl), msg.severity === 'error' ? 'high' : 'normal')
+      if ('gone' in out) {
+        await this.db.delete(p).where(eq(p.id, sub.id))
+        return 'The browser no longer accepts notifications; its subscription was removed'
+      }
+      if ('error' in out) error = out.error
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    }
+    try {
+      await this.db.update(p).set(error ? { lastError: error } : { lastSentAt: new Date(), lastError: null }).where(eq(p.id, sub.id))
+    } catch {
+      // the subscription may have been deleted meanwhile
+    }
+    if (error) console.warn(`notify: push ${sub.id} failed: ${error}`)
+    return error
   }
 
   /** Posts one message to one channel and records the outcome on it. */

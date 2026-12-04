@@ -500,3 +500,28 @@ export const minion = pgTable('minion', {
   updatesJid: text('updates_jid'),
   updatesAt: timestamp('updates_at', { withTimezone: true }),
 })
+
+/** The server's VAPID key pair for Web Push, made on first use. One row, name "vapid"; private is a JWK. */
+export const pushKey = pgTable('push_key', {
+  name: text('name').primaryKey(),
+  publicKey: text('public_key').notNull(),
+  privateKey: text('private_key').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+})
+
+/** A browser that gets Web Push notifications for the events its user picked. */
+export const pushSubscription = pgTable('push_subscription', {
+  id: serial('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => user.id, { onDelete: 'cascade' }),
+  endpoint: text('endpoint').notNull().unique(),
+  p256dh: text('p256dh').notNull(),
+  auth: text('auth').notNull(),
+  // e.g. "Firefox on macOS", from the browser that subscribed
+  label: text('label').notNull(),
+  events: text('events').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  lastSentAt: timestamp('last_sent_at', { withTimezone: true }),
+  lastError: text('last_error'),
+})

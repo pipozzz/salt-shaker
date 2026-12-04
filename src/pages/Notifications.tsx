@@ -1,11 +1,13 @@
 import { useAutomationApi } from '../lib/automation'
-import { BellRing, Check, Copy, FileText, KeyRound, Pencil, Plus, Send, Trash2 } from 'lucide-react'
+import { BellOff, BellRing, Check, Copy, FileText, KeyRound, Pencil, Plus, Send, Trash2 } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { type Channel, type NotifyEvent } from '../api/server'
+import { push, type Channel, type NotifyEvent, type PushSubscriptionRow } from '../api/server'
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Field, Input, Modal, PageHeader, Select, Spinner, Switch } from '../components/ui'
 import { useAsync } from '../lib/hooks'
 import { relTime } from '../lib/format'
+import { browserLabel, currentSubscription, pushSupport, subscribe, subscriptionKeys, type PushSupport } from '../lib/push'
+import { useSession } from '../lib/session'
 
 const FORMAT: Record<Channel['kind'], { label: string; placeholder: string }> = {
   slack: { label: 'Slack format', placeholder: 'https://hooks.slack.com/services/…' },
@@ -42,6 +44,7 @@ export function NotificationsPage() {
   // a signing secret is shown once: right after it's made
   const [secret, setSecret] = useState<{ name: string; value: string } | null>(null)
   const [rotating, setRotating] = useState<Channel | null>(null)
+  const { session } = useSession()
 
   const act = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key)
@@ -155,6 +158,8 @@ export function NotificationsPage() {
           </ul>
         )}
       </Card>
+
+      {session?.mode === 'server' && <PushCard />}
 
       <WeeklyReportCard subscribed={list.data?.channels.filter((ch) => ch.enabled && ch.events.includes('report')).length ?? 0} onSent={list.reload} />
 
@@ -418,3 +423,173 @@ function WeeklyReportCard({ subscribed, onSent }: { subscribed: number; onSent: 
   )
 }
 
+
+const PUSH_DEFAULTS: NotifyEvent[] = ['job_failed', 'approval', 'minion_down', 'pending_key']
+
+const PUSH_UNAVAILABLE: Record<Exclude<PushSupport, 'ok'>, string> = {
+  insecure: 'Browsers only allow notifications on secure pages: open Salt Shaker over https (PUBLIC_URL) to turn them on.',
+  unsupported: 'This browser doesn’t support web notifications.',
+  'ios-home-screen': 'On iPhone and iPad, add Salt Shaker to the Home Screen (Share → Add to Home Screen), open it from there and turn notifications on in it.',
+}
+
+/** Web Push: notifications in this browser, for the events this admin picks, and every admin's browsers. */
+function PushCard() {
+  const support = pushSupport()
+  const list = useAsync(() => push.list(), [])
+  const mineHere = useAsync(() => currentSubscription(), [])
+  const [chosen, setChosen] = useState<Set<NotifyEvent> | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+  const [note, setNote] = useState<string | null>(null)
+  const [removing, setRemoving] = useState<PushSubscriptionRow | null>(null)
+
+  const endpoint = mineHere.data?.endpoint
+  const here = list.data?.subscriptions.find((s) => s.mine && s.endpoint && s.endpoint === endpoint) ?? null
+  const events = chosen ?? new Set(here?.events ?? PUSH_DEFAULTS)
+  const others = list.data?.subscriptions.filter((s) => s !== here) ?? []
+  const changed = !!here && chosen !== null && (chosen.size !== here.events.length || here.events.some((e) => !chosen.has(e)))
+
+  const act = async (key: string, fn: () => Promise<unknown>) => {
+    setBusy(key)
+    setError(null)
+    setNote(null)
+    try {
+      await fn()
+    } catch (e) {
+      setError(e as Error)
+    } finally {
+      setBusy(null)
+      await Promise.all([list.reload(), mineHere.reload()])
+    }
+  }
+
+  const turnOn = () =>
+    act('on', async () => {
+      const sub = await subscribe(list.data!.publicKey)
+      await push.subscribe({ ...subscriptionKeys(sub), events: [...events], label: browserLabel() })
+      setChosen(null)
+    })
+  const turnOff = (row: PushSubscriptionRow) =>
+    act('off', async () => {
+      await push.remove(row.id)
+      await mineHere.data?.unsubscribe()
+      setChosen(null)
+    })
+
+  return (
+    <Card className="mt-6">
+      <CardHeader title="Browser notifications" subtitle="Get alerts as notifications on this computer or phone, even with Salt Shaker closed. Each browser picks its own events." />
+      <div className="space-y-4 p-4 text-sm">
+        {error && <ErrorBox error={error} />}
+        {list.error && <ErrorBox error={list.error} onRetry={list.reload} />}
+        {support !== 'ok' ? (
+          <p className="text-zinc-600 dark:text-zinc-400">{PUSH_UNAVAILABLE[support]}</p>
+        ) : !list.data || mineHere.loading ? (
+          <Spinner />
+        ) : (
+          <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+            <p className="flex flex-wrap items-center gap-2 font-medium">
+              This browser
+              {here ? <Badge tone="green">on</Badge> : <Badge>off</Badge>}
+              <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">{here?.label ?? browserLabel()}</span>
+            </p>
+            <fieldset className="mt-3 grid gap-x-4 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
+              <legend className="mb-1 text-xs font-medium text-zinc-600 dark:text-zinc-400">Notify when</legend>
+              {(Object.keys(EVENT_SHORT) as NotifyEvent[]).map((key) => (
+                <label key={key} className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={events.has(key)}
+                    onChange={(e) => {
+                      const n = new Set(events)
+                      if (e.target.checked) n.add(key)
+                      else n.delete(key)
+                      setChosen(n)
+                    }}
+                    className="accent-accent-600"
+                  />
+                  {EVENT_SHORT[key]}
+                </label>
+              ))}
+            </fieldset>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {here ? (
+                <>
+                  <Button size="sm" variant="primary" disabled={!changed || events.size === 0} loading={busy === 'save'} onClick={() => act('save', async () => (await push.update(here.id, [...events]), setChosen(null)))}>
+                    Save
+                  </Button>
+                  <Button size="sm" icon={<Send className="size-3.5" />} loading={busy === 'test'} onClick={() => act('test', async () => (await push.test(here.id), setNote('Test notification sent')))}>
+                    Test
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<BellOff className="size-3.5" />} loading={busy === 'off'} onClick={() => void turnOff(here)}>
+                    Turn off
+                  </Button>
+                </>
+              ) : (
+                <Button size="sm" variant="primary" icon={<BellRing className="size-3.5" />} disabled={events.size === 0} loading={busy === 'on'} onClick={() => void turnOn()}>
+                  Turn on in this browser
+                </Button>
+              )}
+              {note && <span className="text-xs text-emerald-700 dark:text-emerald-400">{note}</span>}
+              {here?.lastError && (
+                <span className="text-xs text-red-600 dark:text-red-400" title={here.lastError}>
+                  Last attempt failed: {here.lastError.slice(0, 80)}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+        {others.length > 0 && (
+          <div>
+            <p className="mb-1 text-xs font-medium text-zinc-600 dark:text-zinc-400">Other browsers</p>
+            <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+              {others.map((s) => (
+                <li key={s.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2">
+                  <span className="min-w-40 flex-1">
+                    <span className="font-medium">{s.label}</span> <span className="text-zinc-500 dark:text-zinc-400">· {s.user}</span>
+                  </span>
+                  <span className="flex max-w-xs flex-wrap gap-1">
+                    {s.events.map((e) => (
+                      <Badge key={e} tone="accent">
+                        {EVENT_SHORT[e] ?? e}
+                      </Badge>
+                    ))}
+                  </span>
+                  <span className="w-48 text-xs">
+                    {s.lastError ? (
+                      <span className="text-red-600 dark:text-red-400" title={s.lastError}>
+                        Last attempt failed: {s.lastError.slice(0, 60)}
+                      </span>
+                    ) : (
+                      <span className="text-zinc-500 dark:text-zinc-400">{s.lastSentAt ? `Last sent ${relTime(new Date(s.lastSentAt))}` : 'Nothing sent yet'}</span>
+                    )}
+                  </span>
+                  <Button size="sm" variant="ghost" icon={<Trash2 className="size-3.5" />} onClick={() => setRemoving(s)} aria-label={`Stop notifications to ${s.label} of ${s.user}`} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+      <Modal open={!!removing} onClose={() => setRemoving(null)} title="Stop notifications to this browser?">
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          <strong>{removing?.label}</strong> of {removing?.user} will stop getting notifications. They can turn them on again from that browser.
+        </p>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button onClick={() => setRemoving(null)}>Cancel</Button>
+          <Button
+            variant="danger"
+            icon={<Trash2 className="size-4" />}
+            loading={busy === 'remove'}
+            onClick={async () => {
+              await act('remove', () => push.remove(removing!.id))
+              setRemoving(null)
+            }}
+          >
+            Stop
+          </Button>
+        </div>
+      </Modal>
+    </Card>
+  )
+}

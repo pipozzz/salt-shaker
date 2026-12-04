@@ -548,6 +548,30 @@ export interface Channel {
   signed?: boolean
 }
 
+/** A browser that gets Web Push notifications. */
+export interface PushSubscriptionRow {
+  id: number
+  user: string
+  /** e.g. "Firefox on macOS" */
+  label: string
+  events: NotifyEvent[]
+  mine: boolean
+  /** only on the signed-in user's own browsers, so a browser can find its row */
+  endpoint?: string
+  createdAt: string
+  lastSentAt: string | null
+  lastError: string | null
+}
+
+/** Web Push: the server's public key and every admin's browsers; admins only. */
+export const push = {
+  list: () => request<{ publicKey: string; subscriptions: PushSubscriptionRow[] }>('/api/push'),
+  subscribe: (sub: { endpoint: string; keys: { p256dh: string; auth: string }; events: NotifyEvent[]; label: string }) => send<{ id: number }>('POST', '/api/push', sub),
+  update: (id: number, events: NotifyEvent[]) => send('PATCH', `/api/push/${id}`, { events }),
+  remove: (id: number) => send('DELETE', `/api/push/${id}`),
+  test: (id: number) => send('POST', `/api/push/${id}/test`, {}),
+}
+
 export interface AutomationMeta {
   kinds: Record<ScheduleKind, string>
   events: Record<NotifyEvent, string>

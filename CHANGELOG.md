@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.0
+
+**Changes**
+
+- **Run a finished change again, or retry it where it didn't get through**: a finished change's page has a **Run again** button, for those who may run its function. It opens Run with the change's target, function, arguments, batches and reason filled in, so you can look it over before running it. When a change failed or a rollout stopped, **Retry on N** opens Run on just the minions that didn't succeed, with the reason "Retry of change #id: …". Run's confirmation and an admin's approval, when the policy asks for it, apply as always.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.52.0
 
 **Notifications**

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.52.0
+
+**Notifications**
+
+- **Browser notifications** (Web Push): admins get alerts as notifications from their browser, on a computer or a phone, even with Salt Shaker closed. Under **Browser notifications** on the Notifications page, tick the events and click **Turn on in this browser**; **Test** sends one and **Turn off** stops them. Every admin's other browsers are listed, with a button to stop notifications to one. Clicking a notification opens the page it's about. See [Browser notifications](https://pipozzz.github.io/salt-shaker/guide/schedules/#browser-notifications).
+- They need Salt Shaker on https (`PUBLIC_URL`), and the server needs to reach the browsers' push services (Google, Mozilla, Apple) over https. On iPhone and iPad, add Salt Shaker to the Home Screen first. Messages are encrypted for the browser, and the server makes its own VAPID key on first use.
+
+**Upgrading**
+
+- Adds the `push_key` and `push_subscription` tables; the migrations run on start.
+
 ## 1.51.0
 
 **Minions**

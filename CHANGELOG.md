@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.50.0
+
+**Overview**
+
+- **Runbook runs that need someone are on the Overview**: admins see the runs waiting for their approval, other than their own. Whoever started a run paused before a step that asks first, and admins, see that it waits to go on, at which step. Runs that failed or stopped in the last day, other than ones someone stopped, show as critical, with their error, like changes.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.49.0
 
 **Runbooks**

@@ -247,6 +247,23 @@ export const vulnAcceptance = pgTable('vuln_acceptance', {
   endedNotifiedAt: timestamp('ended_notified_at', { withTimezone: true }),
 })
 
+/**
+ * Since when each fixable vulnerability is known on each minion with its fix available: the clock
+ * for its fix deadline. A row goes when a successful scan no longer finds it there.
+ */
+export const vulnFix = pgTable(
+  'vuln_fix',
+  {
+    vulnId: text('vuln_id').notNull(),
+    minion: text('minion').notNull(),
+    since: timestamp('since', { withTimezone: true }).notNull(),
+    // when the "due soon" and "overdue" notifications went out, so each goes out once
+    warnedAt: timestamp('warned_at', { withTimezone: true }),
+    overdueNotifiedAt: timestamp('overdue_notified_at', { withTimezone: true }),
+  },
+  (t) => [primaryKey({ columns: [t.vulnId, t.minion] }), index('vuln_fix_minion').on(t.minion)],
+)
+
 /** The last vulnerability report built, so a restarted server shows it while it builds a new one. */
 export const vulnReport = pgTable('vuln_report', {
   id: text('id').primaryKey(),

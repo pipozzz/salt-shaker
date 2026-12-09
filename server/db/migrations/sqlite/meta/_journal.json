@@ -225,6 +225,13 @@
       "when": 1796383017567,
       "tag": "0031_web_push",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796822970490,
+      "tag": "0032_fix_deadlines",
+      "breakpoints": true
     }
   ]
 }

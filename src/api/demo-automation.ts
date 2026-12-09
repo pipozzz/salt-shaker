@@ -32,6 +32,7 @@ const EVENTS: Record<NotifyEvent, string> = {
   vulns: 'A scheduled vulnerability scan found critical or high vulnerabilities with a fix',
   osquery: "A scheduled osquery query's results changed since its last run",
   acceptance: 'An accepted vulnerability risk ends within 3 days, or has ended',
+  deadline: 'A vulnerability is due for a fix within 3 days, or past its fix deadline',
   approval: 'A change is waiting for an admin to approve it',
   change: 'A change finished, was stopped by failures, or failed to start',
   schedule: 'Any scheduled run finished',
@@ -171,7 +172,7 @@ function runbookView(s: (typeof schedules)[number]) {
 }
 
 const channels: Channel[] = [
-  { id: 1, name: 'Ops Slack', kind: 'slack', url: 'https://hooks.slack.com/…7Qx2', events: ['drift', 'vulns', 'osquery', 'acceptance', 'job_failed', 'report'], enabled: true, lastSentAt: new Date(now - 3 * 3600_000).toISOString(), lastError: null },
+  { id: 1, name: 'Ops Slack', kind: 'slack', url: 'https://hooks.slack.com/…7Qx2', events: ['drift', 'vulns', 'osquery', 'acceptance', 'deadline', 'job_failed', 'report'], enabled: true, lastSentAt: new Date(now - 3 * 3600_000).toISOString(), lastError: null },
   { id: 2, name: 'Incident webhook', kind: 'webhook', url: 'https://alerts.example.com/…ook', events: ['minion_down'], enabled: false, lastSentAt: null, lastError: null, signed: true },
 ]
 

@@ -15,7 +15,7 @@ export interface ReportStats {
   minions: { accepted: number; notAnswering: number | null; quiet: number | null }
   jobs: { run: number; failed: number }
   changes: { done: number; stopped: number; waiting: number }
-  vulns: { critical: number; high: number; fixable: number; criticalBefore: number | null; highBefore: number | null } | null
+  vulns: { critical: number; high: number; fixable: number; criticalBefore: number | null; highBefore: number | null; /** past their fix deadline, when deadlines are on */ overdue?: number | null } | null
   commands: { count: number; people: number }
 }
 
@@ -42,7 +42,7 @@ export function reportMessage(s: ReportStats): ReportMessage {
       `Minions: ${minionBits.join(', ')}`,
       `Jobs: ${s.jobs.run} run, ${s.jobs.failed} failed`,
       ...(changeBits.length ? [`Changes: ${changeBits.join(', ')}`] : []),
-      ...(v ? [`Vulnerabilities: ${v.critical} critical${delta(v.critical, v.criticalBefore)}, ${v.high} high${delta(v.high, v.highBefore)}, ${v.fixable} with a fix`] : []),
+      ...(v ? [`Vulnerabilities: ${v.critical} critical${delta(v.critical, v.criticalBefore)}, ${v.high} high${delta(v.high, v.highBefore)}, ${v.fixable} with a fix${v.overdue ? `, ${v.overdue} past ${v.overdue === 1 ? 'its' : 'their'} fix deadline` : ''}`] : []),
       `Commands from the console and API: ${s.commands.count}, by ${n(s.commands.people, 'person', 'people')}`,
     ],
     severity: s.jobs.failed || v?.critical || m.notAnswering ? 'warning' : 'info',

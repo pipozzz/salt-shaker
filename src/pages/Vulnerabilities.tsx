@@ -27,6 +27,41 @@ const SEVERITY: Record<Severity, { tone: Tone; label: string }> = {
 const LEVELS = ['critical', 'high', 'medium', 'low', 'unknown'] as const
 const FILTERS = ['all', 'critical', 'high', 'medium', 'low'] as const
 const PAGE = 100
+const DAY = 86400_000
+/** due within this long counts as soon, as in the notifications */
+const SOON_MS = 3 * DAY
+const DUES = ['overdue', 'soon'] as const
+const dueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && Date.parse(at) - Date.now() <= SOON_MS
+const matchesDue = (due: (typeof DUES)[number] | null, at: string | null, overdue: boolean) => !due || (due === 'overdue' ? overdue : !overdue && dueSoon(at))
+
+/** Milliseconds until a fix deadline, negative once it's past. */
+const untilDue = (at: string) => Date.parse(at) - Date.now()
+
+/** A fix deadline: how long it's overdue, how soon it's due, or the date. */
+function DueLabel({ at }: { at: string | null }) {
+  if (!at) return <span className="text-zinc-400 dark:text-zinc-500">—</span>
+  const left = untilDue(at)
+  // whole days: overdue by at least one, due in at most the days left
+  const days = Math.max(1, left <= 0 ? Math.floor(-left / DAY) : Math.ceil(left / DAY))
+  const date = new Date(at).toLocaleDateString()
+  if (left <= 0)
+    return (
+      <span className="font-medium whitespace-nowrap text-red-700 dark:text-red-400" title={`Was due ${date}`}>
+        overdue {days} d
+      </span>
+    )
+  if (left <= SOON_MS)
+    return (
+      <span className="font-medium whitespace-nowrap text-amber-700 dark:text-amber-400" title={`Due ${date}`}>
+        due in {days} d
+      </span>
+    )
+  return (
+    <span className="whitespace-nowrap text-zinc-600 dark:text-zinc-400" title={`Due in ${days} days`}>
+      {date}
+    </span>
+  )
+}
 
 export function SeverityBadge({ severity, score }: { severity: Severity; score?: number | null }) {
   const s = SEVERITY[severity]
@@ -74,11 +109,11 @@ function upgradeUrl(minions: string[], pkgs: string[]) {
 }
 
 /** The demo has no server to build the CSV, so it's made here, with the same filters. */
-function exportDemo(f: { severity?: string; fix: boolean; q?: string }) {
+function exportDemo(f: { severity?: string; fix: boolean; due?: (typeof DUES)[number]; q?: string }) {
   const q = (f.q ?? '').toLowerCase()
   const rows = demoVulns
     .findings()
-    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || r.fixed) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
+    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || r.fixed) && (!f.due || (!!r.dueAt && matchesDue(f.due, String(r.dueAt), Date.parse(String(r.dueAt)) <= Date.now()))) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
   download(`vulnerabilities-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv', findingsCsv(rows))
 }
 
@@ -168,6 +203,7 @@ export function VulnerabilitiesPage() {
   const view = VIEWS.find((v) => v === params.get('view')) ?? 'vulns'
   const filter = FILTERS.find((f) => f === params.get('severity')) ?? 'all'
   const fixOnly = params.get('fix') === '1'
+  const due = DUES.find((d) => d === params.get('due')) ?? null
   const query = params.get('q') ?? ''
   const update = (changes: Record<string, string | null>) =>
     setParams(
@@ -211,17 +247,19 @@ export function VulnerabilitiesPage() {
     (v) =>
       (filter === 'all' || v.severity === filter) &&
       (!fixOnly || v.fixable > 0) &&
+      matchesDue(due, v.dueAt, v.overdue > 0) &&
       (!q || v.id.toLowerCase().includes(q) || v.cves.some((c) => c.toLowerCase().includes(q)) || v.packages.some((p) => p.toLowerCase().includes(q)) || v.summary.toLowerCase().includes(q)),
   )
   const minions = (data?.minions ?? [])
     .filter((m) => !q || m.minion.toLowerCase().includes(q) || (m.os ?? '').includes(q))
     .filter((m) => filter === 'all' || m.counts[filter] > 0)
     .filter((m) => !fixOnly || m.counts.fixable > 0)
+    .filter((m) => !due || (due === 'overdue' ? m.overdue > 0 : m.dueSoon > 0))
     .sort((a, b) => worst(b.counts) - worst(a.counts) || a.minion.localeCompare(b.minion))
   const acceptedList = (data?.accepted ?? []).filter((a) => !q || a.id.toLowerCase().includes(q) || a.note.toLowerCase().includes(q) || a.packages.some((p) => p.toLowerCase().includes(q)))
   const changed = () => setReloads((n) => n + 1)
   const soon = (data?.accepted ?? []).filter((a) => a.expiresAt && expiresSoon(a.expiresAt)).length
-  const filterKey = `${view}|${filter}|${fixOnly}|${q}`
+  const filterKey = `${view}|${filter}|${fixOnly}|${due}|${q}`
   const [paging, setPaging] = useState({ key: '', count: PAGE })
   const count = paging.key === filterKey ? paging.count : PAGE
 
@@ -230,8 +268,12 @@ export function VulnerabilitiesPage() {
   const affected = scanned.filter((m) => LEVELS.some((l) => m.counts[l] > 0)).length
   const lastScan = data?.minions.reduce<string | null>((a, m) => (!a || m.scannedAt > a ? m.scannedAt : a), null)
   // the export has the filters of the page
-  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fixOnly, q: query || undefined }
-  const filtered = filter !== 'all' || fixOnly || !!query
+  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fixOnly, due: due ?? undefined, q: query || undefined }
+  const filtered = filter !== 'all' || fixOnly || !!due || !!query
+  // fix deadlines, when the server sets them (FIX_DEADLINE_DAYS)
+  const deadlines = Object.entries(data?.deadlines ?? {})
+  const overdueCount = all.filter((v) => v.overdue > 0).length
+  const soonCount = all.filter((v) => !v.overdue && dueSoon(v.dueAt)).length
   const run = scan.run
   const scanning = !!run && !run.done
 
@@ -341,10 +383,23 @@ export function VulnerabilitiesPage() {
 
       {data && data.minions.length > 0 && (
         <>
-          <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className={clsx('mb-6 grid grid-cols-2 gap-3', deadlines.length ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
             <Stat label="Critical" value={all.filter((v) => v.severity === 'critical').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'critical') ? 'red' : 'zinc'} />
             <Stat label="High" value={all.filter((v) => v.severity === 'high').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'high') ? 'amber' : 'zinc'} />
             <Stat label="With a fix available" value={all.filter((v) => v.fixable > 0).length} icon={<Wrench />} tone="accent" hint={`of ${all.length} known`} />
+            {deadlines.length > 0 && (
+              <Stat
+                label="Past fix deadline"
+                value={overdueCount}
+                icon={<CalendarClock />}
+                tone={overdueCount ? 'red' : soonCount ? 'amber' : 'green'}
+                hint={
+                  <span title={`Days to fix in once a fix is out: ${deadlines.map(([s, d]) => `${s} ${d}`).join(', ')}`}>
+                    {soonCount ? `${soonCount} due within 3 days` : `${deadlines.map(([s, d]) => `${s} ${d} d`).join(' · ')}`}
+                  </span>
+                }
+              />
+            )}
             <Stat label="Minions affected" value={`${affected}/${scanned.length}`} icon={<Server />} tone="zinc" hint={data.minions.length > scanned.length ? `${data.minions.length - scanned.length} not covered` : undefined} />
           </div>
 
@@ -380,6 +435,13 @@ export function VulnerabilitiesPage() {
                     <input type="checkbox" checked={fixOnly} onChange={(e) => update({ fix: e.target.checked ? '1' : null })} className="accent-accent-600" />
                     Fix available
                   </label>
+                  {deadlines.length > 0 && (
+                    <Select value={due ?? ''} onChange={(e) => update({ due: e.target.value || null })} aria-label="Fix deadline" className="sm:w-48">
+                      <option value="">Any deadline</option>
+                      <option value="overdue">Past fix deadline</option>
+                      <option value="soon">Due within 3 days</option>
+                    </Select>
+                  )}
                 </>
               )}
             </div>
@@ -396,7 +458,7 @@ export function VulnerabilitiesPage() {
               )
             ) : view === 'vulns' ? (
               list.length ? (
-                <VulnTable list={list.slice(0, count)} canUpgrade={canUpgrade} canAccept={canAccept} onChanged={changed} />
+                <VulnTable list={list.slice(0, count)} deadlines={deadlines.length > 0} canUpgrade={canUpgrade} canAccept={canAccept} onChanged={changed} />
               ) : (
                 <Empty icon={<ShieldCheck />} title={all.length ? 'Nothing matches' : 'No known vulnerabilities'}>
                   {all.length ? 'Try a different filter.' : 'OSV.dev knows of no vulnerability in the installed package versions.'}
@@ -435,7 +497,7 @@ interface AcceptProps {
   onChanged: () => void
 }
 
-function VulnTable({ list, canUpgrade, ...accept }: { list: VulnSummary[]; canUpgrade: boolean } & AcceptProps) {
+function VulnTable({ list, deadlines, canUpgrade, ...accept }: { list: VulnSummary[]; deadlines: boolean; canUpgrade: boolean } & AcceptProps) {
   const [open, setOpen] = useState<string | null>(null)
   return (
     <div className="overflow-x-auto">
@@ -447,12 +509,17 @@ function VulnTable({ list, canUpgrade, ...accept }: { list: VulnSummary[]; canUp
             <th className="px-3 py-2.5 font-medium">Vulnerability</th>
             <th className="px-3 py-2.5 font-medium">Package</th>
             <th className="hidden px-3 py-2.5 font-medium lg:table-cell">Summary</th>
-            <th className="px-3 py-2.5 pr-4 font-medium">Minions</th>
+            <th className={clsx('px-3 py-2.5 font-medium', !deadlines && 'pr-4')}>Minions</th>
+            {deadlines && (
+              <th className="px-3 py-2.5 pr-4 font-medium" title="The earliest fix deadline among its minions">
+                Fix due
+              </th>
+            )}
           </tr>
         </thead>
         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
           {list.map((v) => (
-            <VulnRow key={v.id} v={v} open={open === v.id} onToggle={() => setOpen(open === v.id ? null : v.id)} canUpgrade={canUpgrade} {...accept} />
+            <VulnRow key={v.id} v={v} deadlines={deadlines} open={open === v.id} onToggle={() => setOpen(open === v.id ? null : v.id)} canUpgrade={canUpgrade} {...accept} />
           ))}
         </tbody>
       </table>
@@ -460,7 +527,7 @@ function VulnTable({ list, canUpgrade, ...accept }: { list: VulnSummary[]; canUp
   )
 }
 
-function VulnRow({ v, open, onToggle, canUpgrade, ...accept }: { v: VulnSummary; open: boolean; onToggle: () => void; canUpgrade: boolean } & AcceptProps) {
+function VulnRow({ v, deadlines, open, onToggle, canUpgrade, ...accept }: { v: VulnSummary; deadlines: boolean; open: boolean; onToggle: () => void; canUpgrade: boolean } & AcceptProps) {
   return (
     <>
       <tr onClick={onToggle} className="cursor-pointer align-top hover:bg-zinc-50 dark:hover:bg-zinc-800/30">
@@ -477,14 +544,20 @@ function VulnRow({ v, open, onToggle, canUpgrade, ...accept }: { v: VulnSummary;
         </td>
         <td className="px-3 py-2.5 font-mono text-xs">{v.packages.join(', ')}</td>
         <td className="hidden max-w-md px-3 py-2.5 text-xs text-zinc-600 lg:table-cell dark:text-zinc-400">{v.summary}</td>
-        <td className="px-3 py-2.5 pr-4 whitespace-nowrap">
+        <td className={clsx('px-3 py-2.5 whitespace-nowrap', !deadlines && 'pr-4')}>
           <Badge>{v.minions}</Badge>
           <span className="ml-1.5 text-xs text-zinc-500 dark:text-zinc-400">{v.fixable === v.minions ? 'fix available' : v.fixable ? `${v.fixable} with a fix` : 'no fix yet'}</span>
         </td>
+        {deadlines && (
+          <td className="px-3 py-2.5 pr-4 text-xs">
+            <DueLabel at={v.dueAt} />
+            {v.overdue > 0 && v.overdue < v.fixable && <span className="ml-1 text-zinc-500 dark:text-zinc-400">on {v.overdue}</span>}
+          </td>
+        )}
       </tr>
       {open && (
         <tr>
-          <td colSpan={6} className="bg-zinc-50/60 px-4 py-3 dark:bg-zinc-900/40">
+          <td colSpan={deadlines ? 7 : 6} className="bg-zinc-50/60 px-4 py-3 dark:bg-zinc-900/40">
             <Affected id={v.id} canUpgrade={canUpgrade} {...accept} />
           </td>
         </tr>
@@ -500,6 +573,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
   const fixable = data.minions.filter((m) => m.fixed)
+  const anyDue = data.minions.some((m) => m.dueAt)
   return (
     <div className="space-y-3">
       <p className="text-sm text-zinc-700 lg:hidden dark:text-zinc-300">{data.vuln.summary}</p>
@@ -508,7 +582,8 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
           <tr className="text-left text-zinc-500 dark:text-zinc-400">
             <th className="py-1 pr-3 font-medium">Minion</th>
             <th className="py-1 pr-3 font-medium">Installed</th>
-            <th className="py-1 font-medium">Fixed in</th>
+            <th className={clsx('py-1 font-medium', anyDue && 'pr-3')}>Fixed in</th>
+            {anyDue && <th className="py-1 font-medium">Fix due</th>}
           </tr>
         </thead>
         <tbody>
@@ -522,7 +597,12 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
               <td className="py-1 pr-3 font-mono text-zinc-600 dark:text-zinc-400" title={m.binaries.length ? `Installed: ${m.binaries.join(', ')}` : undefined}>
                 {m.package} {m.version}
               </td>
-              <td className="py-1 font-mono text-zinc-600 dark:text-zinc-400">{m.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+              <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{m.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+              {anyDue && (
+                <td className="py-1">
+                  <DueLabel at={m.dueAt} />
+                </td>
+              )}
             </tr>
           ))}
         </tbody>
@@ -796,7 +876,10 @@ function MinionRow({ m, open, onToggle }: { m: VulnMinion; open: boolean; onTogg
         <td className="px-3 py-2.5 font-mono font-medium">{m.minion}</td>
         <td className="px-3 py-2.5 text-zinc-600 dark:text-zinc-400">{m.os ?? '—'}</td>
         <td className="px-3 py-2.5">{m.error ? <span className="text-xs text-zinc-500 dark:text-zinc-400">{m.error}</span> : <CountsBadges counts={m.counts} />}</td>
-        <td className="hidden px-3 py-2.5 text-zinc-600 tabular-nums sm:table-cell dark:text-zinc-400">{m.error ? '' : m.counts.fixable}</td>
+        <td className="hidden px-3 py-2.5 text-zinc-600 tabular-nums sm:table-cell dark:text-zinc-400">
+          {m.error ? '' : m.counts.fixable}
+          {!m.error && m.overdue > 0 && <span className="ml-1.5 text-xs font-medium whitespace-nowrap text-red-700 dark:text-red-400">{m.overdue} overdue</span>}
+        </td>
         <td className="hidden px-3 py-2.5 pr-4 text-xs text-zinc-500 md:table-cell dark:text-zinc-400">
           <Link
             to={`/jobs/${m.jid}`}
@@ -867,6 +950,7 @@ function Findings({ minion }: { minion: string }) {
 
 function FindingsTable({ findings }: { findings: VulnFinding[] }) {
   if (!findings.length) return <p className="text-sm text-zinc-500 dark:text-zinc-400">No known vulnerabilities.</p>
+  const anyDue = findings.some((f) => f.dueAt)
   return (
     <table className="w-full text-xs">
       <thead>
@@ -874,7 +958,8 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
           <th className="py-1 pr-3 font-medium">Severity</th>
           <th className="py-1 pr-3 font-medium">Vulnerability</th>
           <th className="py-1 pr-3 font-medium">Installed</th>
-          <th className="py-1 font-medium">Fixed in</th>
+          <th className={clsx('py-1 font-medium', anyDue && 'pr-3')}>Fixed in</th>
+          {anyDue && <th className="py-1 font-medium">Fix due</th>}
         </tr>
       </thead>
       <tbody>
@@ -889,7 +974,12 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
             <td className="py-1 pr-3 font-mono text-zinc-600 dark:text-zinc-400">
               {f.package} {f.version}
             </td>
-            <td className="py-1 font-mono text-zinc-600 dark:text-zinc-400">{f.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+            <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{f.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+            {anyDue && (
+              <td className="py-1">
+                <DueLabel at={f.dueAt} />
+              </td>
+            )}
           </tr>
         ))}
       </tbody>

@@ -107,13 +107,13 @@ const keyList = async () => {
 const acceptedMinions = async () => (await keyList())?.ids ?? null
 // ROLE: a web instance leaves the background work to a worker, a worker doesn't serve the UI or API
 const background = config.role !== 'web'
-const vulns = new VulnService(db, schema, new OsvClient(config.osvApiUrl), { minions: acceptedMinions, builds: background })
+const vulns = new VulnService(db, schema, new OsvClient(config.osvApiUrl), { minions: acceptedMinions, builds: background, fixDeadlines: config.fixDeadlines })
 const history = new HistoryRecorder(db, schema, events, config.historyDays, config.auditDays, saltBackground)
 const notifier = new Notifier(db, schema, config.publicUrl)
 if (config.smtpUrl) notifier.mail = smtpMailer(config.smtpUrl, config.smtpFrom)
 history.onEvent((tag, data) => notifier.onEvent(tag, data))
 history.onReturn((r) => notifier.onReturn(r))
-const weeklyReport = new WeeklyReport({ db, schema, accepted: acceptedMinions, send: (m) => notifier.emit('report', m) })
+const weeklyReport = new WeeklyReport({ db, schema, accepted: acceptedMinions, send: (m) => notifier.emit('report', m), overdue: () => vulns.overdueCount() })
 // the fleet's state for Minions, Map and Overview, read from the master here instead of by every page
 const minions = new MinionCollector({ db, schema, salt: saltBackground, checksStatus: config.presenceMinutes <= 0 })
 history.onEvent((tag) => minions.onEvent(tag))

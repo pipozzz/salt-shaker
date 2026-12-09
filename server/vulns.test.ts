@@ -2,10 +2,10 @@ import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../src/lib/inventory'
 import { vulnRoutes } from './routes/vulns'
-import { vulnMessage } from './summaries'
+import { deadlineMessages, vulnMessage } from './summaries'
 import { openTestDatabase, testDialects } from './testdb'
 import type { Env } from './types'
-import { cvss3Score, ecosystemFor, OsvClient, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary } from './vulns'
+import { cvss3Score, ecosystemFor, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary } from './vulns'
 
 const inventory = (os: string, ...pkgs: string[]) => [`os\t${os}`, ...pkgs.map((p) => `pkg\t${p}`), ''].join('\n')
 
@@ -58,6 +58,36 @@ describe('cvss3Score', () => {
   it('ignores other versions and broken vectors', () => {
     expect(cvss3Score('CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N')).toBeNull()
     expect(cvss3Score('CVSS:3.1/AV:X')).toBeNull()
+  })
+})
+
+describe('parseFixDeadlines', () => {
+  it('takes days by severity, critical 7 and high 30 unless set, or off', () => {
+    expect(parseFixDeadlines(undefined)).toEqual({ critical: 7, high: 30 })
+    expect(parseFixDeadlines(' Critical:3, high=14 ,medium:90')).toEqual({ critical: 3, high: 14, medium: 90 })
+    expect(parseFixDeadlines('off')).toEqual({})
+    expect(parseFixDeadlines('')).toEqual({})
+    expect(() => parseFixDeadlines('critical:0')).toThrow(/FIX_DEADLINE_DAYS: "critical:0"/)
+    expect(() => parseFixDeadlines('urgent:7')).toThrow(/isn't severity:days/)
+    expect(() => parseFixDeadlines('7')).toThrow()
+  })
+})
+
+describe('deadlineMessages', () => {
+  it('says what is due soon and what is overdue, per vulnerability, earliest first', () => {
+    const d = (vulnId: string, minion: string, day: number, severity = 'critical', pkg = 'openssl') => ({ vulnId, severity, package: pkg, minion, dueAt: new Date(Date.UTC(2026, 11, day)) })
+    expect(deadlineMessages([d('CVE-1', 'web-02', 5), d('CVE-1', 'web-01', 4)], [])).toEqual([
+      { title: 'Fix for CVE-1 is due within 3 days on 2 minions', lines: ['CVE-1 (critical, openssl) on web-01, web-02: due 2026-12-04', 'Upgrade the packages, or accept the risk to stop the clock.'], severity: 'warning', path: '/vulnerabilities?due=soon' },
+    ])
+    const [overdue] = deadlineMessages([], [d('CVE-2', 'db', 3, 'medium', 'curl'), d('CVE-1', 'web-01', 1, 'high', 'sudo')])
+    expect(overdue).toEqual({
+      title: '2 vulnerabilities past their fix deadline',
+      lines: ['CVE-1 (high, sudo) on web-01: was due 2026-12-01', 'CVE-2 (medium, curl) on db: was due 2026-12-03'],
+      severity: 'error',
+      path: '/vulnerabilities?due=overdue',
+    })
+    expect(deadlineMessages([], [d('CVE-2', 'db', 3, 'medium')])[0].severity).toBe('warning')
+    expect(deadlineMessages([], [])).toEqual([])
   })
 })
 
@@ -199,6 +229,77 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     await again.get()
     expect(osv.calls.batch).toBe(2)
     expect(osv.calls.vulns).toHaveLength(2)
+  })
+
+  it('starts the clock when a fix is out, stops it when the minion is upgraded, and announces deadlines once', async () => {
+    const { db, schema, scan } = await setup()
+    const vulnerable = inventory('debian\t12\t12', 'openssl\t3.0.11-1~deb12u2\tlibssl3', 'bash\t5.2.15-2\tbash')
+    const upgraded = inventory('debian\t12\t12', 'openssl\t3.0.15-1~deb12u1\tlibssl3', 'bash\t5.2.15-2\tbash')
+    await scan('1', 0, { web: { ret: vulnerable }, db: { ret: vulnerable } })
+    const DAY = 86400_000
+    let now = NOW
+    const svc = new VulnService(db, schema, fakeOsv(affects, records).client, { now: () => now, fixDeadlines: { critical: 7, low: 30 } })
+    const app = new Hono<Env>()
+    app.use('*', async (c, next) => {
+      c.set('user', { id: 'ann', name: 'ann', username: 'ann', role: 'viewer' })
+      await next()
+    })
+    app.route('/api', vulnRoutes({ vulns: svc }))
+    const list = async () => ((await (await app.request('/api/vulns')).json()) as { deadlines: object; vulns: Array<{ id: string; dueAt: string | null; overdue: number }>; minions: Array<{ minion: string; overdue: number; dueSoon: number }> })
+
+    // the openssl fix is out on both minions: due in 7 days; bash has no fix, so no deadline
+    await svc.get()
+    const due = new Date(NOW + 7 * DAY).toISOString()
+    let got = await list()
+    expect(got.deadlines).toEqual({ critical: 7, low: 30 })
+    expect(got.vulns.map((v) => [v.id, v.dueAt, v.overdue])).toEqual([
+      ['DEBIAN-CVE-2024-1', due, 0],
+      ['DEBIAN-CVE-2024-2', null, 0],
+    ])
+    expect(await svc.deadlineNotices()).toEqual({ soon: [], overdue: [] })
+
+    // within 3 days of it: announced once, for both minions
+    now = NOW + 5 * DAY
+    const notice = (minion: string) => ({ vulnId: 'DEBIAN-CVE-2024-1', severity: 'critical', package: 'openssl', minion, dueAt: new Date(due) })
+    expect(await svc.deadlineNotices()).toEqual({ soon: [notice('db'), notice('web')], overdue: [] })
+    expect(await svc.deadlineNotices()).toEqual({ soon: [], overdue: [] })
+    expect((await list()).minions.map((m) => [m.minion, m.overdue, m.dueSoon])).toEqual([
+      ['db', 0, 1],
+      ['web', 0, 1],
+    ])
+
+    // web is upgraded, db's next scan fails: web's clock stops, db's keeps running
+    await scan('2', 5, { web: { ret: upgraded }, db: { ret: 'boom', retcode: 1 } })
+    // the build a page started before this scan finishes first; the next one has the new scan
+    now += 60_000
+    await svc.get()
+    await svc.get()
+    expect((await db.select().from(schema.vulnFix)).map((r) => [r.vulnId, r.minion])).toEqual([['DEBIAN-CVE-2024-1', 'db']])
+
+    // past due: announced once, for db only, and counted
+    now = NOW + 8 * DAY
+    expect(await svc.deadlineNotices()).toEqual({ soon: [], overdue: [notice('db')] })
+    expect(await svc.deadlineNotices()).toEqual({ soon: [], overdue: [] })
+    expect(await svc.overdueCount()).toBe(1)
+    got = await list()
+    expect(got.vulns[0]).toMatchObject({ id: 'DEBIAN-CVE-2024-1', dueAt: due, overdue: 1 })
+    expect(got.minions.map((m) => [m.minion, m.overdue])).toEqual([
+      ['db', 1],
+      ['web', 0],
+    ])
+    const csv = async (q: string) => (await (await app.request(`/api/vulns/export${q}`)).text()).trim().split('\r\n').slice(1).map((l) => l.split(',').slice(0, 1).concat(l.split(',')[10]).join(' '))
+    expect(await csv('?due=overdue')).toEqual([`db ${due.slice(0, 10)}`])
+    expect(await csv('?due=soon')).toEqual([])
+
+    // an accepted vulnerability has no deadline while it's accepted
+    await svc.accept({ vulnId: 'DEBIAN-CVE-2024-1', note: 'firewalled', acceptedBy: 'ops', acceptedAt: new Date(now), expiresAt: null })
+    expect(await svc.overdueCount()).toBe(0)
+    expect((await list()).vulns.map((v) => v.dueAt)).toEqual([null])
+
+    // and with deadlines off there are none
+    const off = new VulnService(db, schema, fakeOsv(affects, records).client, { now: () => now })
+    expect(await off.overdueCount()).toBeNull()
+    expect(await off.deadlineNotices()).toEqual({ soon: [], overdue: [] })
   })
 
   it('only shows what a worker built on an instance that does not build (ROLE=web)', async () => {
@@ -360,8 +461,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const all = await get('/vulns')
     expect(all.status).toBe(200)
     expect(all.body.vulns).toEqual([
-      { id: 'DEBIAN-CVE-2024-1', cves: [], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], minions: 1, fixable: 1 },
-      { id: 'DEBIAN-CVE-2024-2', cves: [], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], minions: 2, fixable: 0 },
+      { id: 'DEBIAN-CVE-2024-1', cves: [], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], minions: 1, fixable: 1, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-2', cves: [], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], minions: 2, fixable: 0, dueAt: null, overdue: 0 },
     ])
     expect((all.body.minions as { minion: string; counts: object }[]).map((m) => [m.minion, m.counts])).toEqual([
       ['db', { critical: 0, high: 0, medium: 0, low: 1, unknown: 0, fixable: 0 }],
@@ -410,8 +511,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     expect(csv.headers.get('content-type')).toBe('text/csv; charset=utf-8')
     expect(csv.headers.get('content-disposition')).toMatch(/^attachment; filename="vulnerabilities-\d{4}-\d{2}-\d{2}\.csv"$/)
     expect((await csv.text()).split('\r\n')).toEqual([
-      'minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,summary,inventory_at',
-      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,,critical,9.8,3.0.15-1~deb12u1,Bad thing,${at.toISOString()}`,
+      'minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,fix_due,summary,inventory_at',
+      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,,critical,9.8,3.0.15-1~deb12u1,,Bad thing,${at.toISOString()}`,
       '',
     ])
     const everything = await (await app.request('/api/vulns/export', { headers: { 'x-user': 'ann:viewer' } })).text()

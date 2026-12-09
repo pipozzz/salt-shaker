@@ -42,7 +42,7 @@ export interface Overview {
   minions: { accepted: number; up: number | null; down: number | null; pending: number }
   compliance: { checked: number; ok: number; drift: number; error: number; checkedAt: string | null } | null
   patches: { scanned: number; needing: number; packages: number; checkedAt: string | null } | null
-  vulns: { critical: number; high: number; fixable: number; affected: number; scanned: number } | null
+  vulns: { critical: number; high: number; fixable: number; affected: number; scanned: number; overdue: number } | null
   jobs: { failed: number } | null
   attention: AttentionItem[]
 }
@@ -91,6 +91,7 @@ export function overview(i: OverviewInput): Overview {
       fixable: i.vulns.vulns.filter((v) => v.fixable > 0).length,
       affected: scanned.filter((m) => m.counts.critical + m.counts.high + m.counts.medium + m.counts.low + m.counts.unknown > 0).length,
       scanned: scanned.length,
+      overdue: i.vulns.vulns.filter((v) => v.overdue > 0).length,
     }
     if (fixableBad.length) {
       const worst = fixableBad[0]
@@ -103,6 +104,22 @@ export function overview(i: OverviewInput): Overview {
         action: 'Upgrade',
       })
     }
+    // fix deadlines: the ones past due, worst first, then those due within 3 days
+    const overdue = i.vulns.vulns.filter((v) => v.overdue > 0)
+    if (overdue.length) {
+      const worst = overdue[0]
+      add({
+        id: 'vulns-overdue',
+        level: overdue.some((v) => v.severity === 'critical') ? 'critical' : 'warning',
+        title: `${plural(overdue.length, 'vulnerability', 'vulnerabilities')} past ${overdue.length === 1 ? 'its' : 'their'} fix deadline`,
+        detail: `${worst.id} in ${worst.packages.join(', ')} on ${plural(worst.overdue, 'minion')}${worst.dueAt ? `, was due ${worst.dueAt.slice(0, 10)}` : ''}${overdue.length > 1 ? `, and ${overdue.length - 1} more` : ''}`,
+        to: '/vulnerabilities?due=overdue',
+        action: 'See them',
+      })
+    }
+    const dueSoon = i.vulns.vulns.filter((v) => !v.overdue && v.dueAt && Date.parse(v.dueAt) - i.now <= 3 * DAY)
+    if (dueSoon.length)
+      add({ id: 'vulns-due', level: 'info', title: `${plural(dueSoon.length, 'vulnerability', 'vulnerabilities')} due for a fix within 3 days`, detail: names(dueSoon.map((v) => v.id), 3), to: '/vulnerabilities?due=soon', action: 'See them' })
     const lastScan = latest(i.vulns.minions.map((m) => m.scannedAt))
     if (lastScan && i.now - Date.parse(lastScan) > 7 * DAY) add({ id: 'vulns-stale', level: 'info', title: 'No vulnerability scan in a week', detail: 'New advisories only show up after a scan.', to: '/vulnerabilities', action: 'Scan' })
     const ending = i.vulns.accepted.filter((a) => a.expiresAt && Date.parse(a.expiresAt) - i.now < 7 * DAY && Date.parse(a.expiresAt) > i.now)

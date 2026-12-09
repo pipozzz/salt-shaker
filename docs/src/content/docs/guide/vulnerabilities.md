@@ -29,7 +29,7 @@ Each minion's latest successful inventory from the last 30 days counts, so scann
 - **Upgrade on N minions** opens [Run](/salt-shaker/guide/run/) with `pkg.install pkgs=[…] only_upgrade=True` for the minions that have a fix. Nothing runs until you start it there.
 - On [Patches](/salt-shaker/guide/patches/#security-fixes), the pending upgrades that fix something are marked, and **Upgrade security fixes** installs just those. After an upgrade there, the minions' inventory is refreshed, so the report catches up right away.
 
-**Export CSV** downloads every finding with the page's filters, one row per minion and package: the installed and fixed versions, the vulnerability and its CVEs, the severity and CVSS score, a summary and when the inventory was taken. Handy for a ticketing system or a report.
+**Export CSV** downloads every finding with the page's filters, one row per minion and package: the installed and fixed versions, the vulnerability and its CVEs, the severity and CVSS score, the fix deadline, a summary and when the inventory was taken. Handy for a ticketing system or a report.
 
 The [Minions](/salt-shaker/guide/minions/) list gets a **Vulnerabilities** column once there is a scan, linking to the **Vulnerabilities** tab of each minion's page, and its CSV export includes the counts.
 
@@ -44,6 +44,18 @@ The rating is the distribution's own when it has one: Ubuntu's priority, the Red
 ### Trend
 
 With the server, the report's totals are kept for every day: distinct critical and high vulnerabilities, how many have a fix, and how many minions are affected. Once there are two days, **Last 90 days** charts them above the list; hover a day to see its numbers. Accepted vulnerabilities are left out, and a day when OSV.dev couldn't be reached isn't recorded.
+
+## Fix deadlines
+
+With the server, each vulnerability gets a deadline to be fixed by, counted from when a fix is out for it on a minion: by default **7 days for critical** and **30 days for high**. `FIX_DEADLINE_DAYS` on the server sets them, for example `critical:3,high:14,medium:90`, or `off` for none (see [configuration](/salt-shaker/reference/configuration/)).
+
+- The clock starts the first time a report finds the vulnerability on a minion with a fixed version available, and stops once a successful scan no longer finds it there, because the package was upgraded. A failed scan doesn't stop it. Vulnerabilities already in the fleet when you upgrade Salt Shaker start counting then.
+- **By vulnerability** has a **Fix due** column with the earliest deadline among its minions: *overdue 2 d* in red, *due in 2 d* in amber within 3 days, the date otherwise. Open a vulnerability, or a minion, to see each minion's deadline. **By minion** counts the overdue ones per minion.
+- **Past fix deadline** counts the overdue vulnerabilities above the list, and the deadline filter shows just those, or those due within 3 days.
+- The [Overview](/salt-shaker/guide/overview/) lists overdue vulnerabilities, as critical when a critical one is overdue, and those due within 3 days.
+- The **Fix deadlines** [notification](/salt-shaker/guide/schedules/#notifications) tells you 3 days before, and once more when a deadline has passed, per vulnerability and minion. The [weekly report](/salt-shaker/guide/schedules/#weekly-report) counts the overdue ones.
+
+An accepted vulnerability has no deadline while it's accepted. Its clock keeps running, so when the acceptance ends it can be overdue right away; the **Risk acceptances** notification warns 3 days before that.
 
 ## Accepting a risk
 

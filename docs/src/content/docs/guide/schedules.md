@@ -56,6 +56,7 @@ Removing a window frees the schedules that waited for it; they run on their cron
 | Vulnerabilities | a scheduled vulnerability scan found critical or high vulnerabilities that an upgrade fixes |
 | Query changes | a scheduled osquery query returned rows that weren't there last time, or lost some |
 | Risk acceptances | an accepted vulnerability risk ends within 3 days, and again when it has ended |
+| Fix deadlines | a vulnerability's [fix deadline](/salt-shaker/guide/vulnerabilities/#fix-deadlines) is 3 days away, and again when it has passed |
 | Every scheduled run | any schedule finished, with its summary |
 | Failed jobs | a job failed on any minion; failures of one job are combined into one alert |
 | Pending keys | a new minion is waiting for approval; at most once every 6 hours per minion |
@@ -66,7 +67,7 @@ Minions that are already down when the server starts are not reported, only the 
 
 ### Weekly report
 
-For people who don't open the console every day, the **Weekly report** sums up the last seven days in a few lines: how many minions are accepted, not answering and quiet for 30+ days; jobs run and failed; changes rolled out, stopped and waiting for approval; critical and high vulnerabilities with the change since a week earlier; and how many commands came from the console and the API, by how many people. It goes out on Mondays at 8:00 in the server's time zone (set `TZ` on the container to pick yours), once per week, to the channels that tick it. The Notifications page shows it as it stands now, with **Send now**.
+For people who don't open the console every day, the **Weekly report** sums up the last seven days in a few lines: how many minions are accepted, not answering and quiet for 30+ days; jobs run and failed; changes rolled out, stopped and waiting for approval; critical and high vulnerabilities with the change since a week earlier, and how many are past their fix deadline; and how many commands came from the console and the API, by how many people. It goes out on Mondays at 8:00 in the server's time zone (set `TZ` on the container to pick yours), once per week, to the channels that tick it. The Notifications page shows it as it stands now, with **Send now**.
 
 #### Printable report
 

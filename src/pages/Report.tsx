@@ -88,7 +88,7 @@ export function ReportPage() {
               value={s.vulns?.critical ?? '–'}
               icon={<ShieldAlert />}
               tone={s.vulns?.critical ? 'red' : 'green'}
-              hint={s.vulns ? `${signed(s.vulns.critical, s.vulns.criticalBefore)} · ${s.vulns.fixable} with a fix` : 'no scan yet'}
+              hint={s.vulns ? `${signed(s.vulns.critical, s.vulns.criticalBefore)} · ${s.vulns.fixable} with a fix${s.vulns.overdue ? ` · ${s.vulns.overdue} overdue` : ''}` : 'no scan yet'}
             />
             <Stat label="High vulnerabilities" value={s.vulns?.high ?? '–'} icon={<ShieldAlert />} tone={s.vulns?.high ? 'amber' : 'green'} hint={s.vulns ? signed(s.vulns.high, s.vulns.highBefore) : undefined} />
             <Stat label="Commands run" value={s.commands.count} icon={<Terminal />} hint={`by ${s.commands.people} ${s.commands.people === 1 ? 'person' : 'people'}, from the console and API`} />

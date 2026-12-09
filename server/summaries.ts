@@ -182,3 +182,56 @@ export function acceptanceMessages(soon: AcceptanceLine[], ended: AcceptanceLine
     })
   return out
 }
+
+export interface DeadlineLine {
+  vulnId: string
+  severity: string
+  package: string
+  minion: string
+  dueAt: Date
+}
+
+/** "web-01, web-02 and 3 more" */
+const someMinions = (ids: string[], max = 5) => (ids.length <= max ? ids.join(', ') : `${ids.slice(0, max).join(', ')} and ${ids.length - max} more`)
+
+/** One line per vulnerability, earliest due first, with the minions it's due on. */
+function deadlineLines(list: DeadlineLine[], due: (d: string) => string, max = 10) {
+  const by = new Map<string, { first: DeadlineLine; packages: Set<string>; minions: string[]; dueAt: Date }>()
+  for (const d of list) {
+    const e = by.get(d.vulnId) ?? { first: d, packages: new Set<string>(), minions: [], dueAt: d.dueAt }
+    e.packages.add(d.package)
+    e.minions.push(d.minion)
+    if (d.dueAt < e.dueAt) e.dueAt = d.dueAt
+    by.set(d.vulnId, e)
+  }
+  const rows = [...by.values()].sort((a, b) => +a.dueAt - +b.dueAt || a.first.vulnId.localeCompare(b.first.vulnId))
+  const lines = rows.slice(0, max).map((e) => `${e.first.vulnId} (${e.first.severity}, ${[...e.packages].sort().join(', ')}) on ${someMinions(e.minions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })))}: ${due(e.dueAt.toISOString().slice(0, 10))}`)
+  if (rows.length > max) lines.push(`and ${rows.length - max} more`)
+  return { count: by.size, lines }
+}
+
+const vulnerabilities = (n: number) => `${n} ${n === 1 ? 'vulnerability' : 'vulnerabilities'}`
+
+/** One message for the fixes due within 3 days, one for those past due. */
+export function deadlineMessages(soon: DeadlineLine[], overdue: DeadlineLine[]): Message[] {
+  const out: Message[] = []
+  if (soon.length) {
+    const { count, lines } = deadlineLines(soon, (d) => `due ${d}`)
+    out.push({
+      title: count === 1 ? `Fix for ${soon[0].vulnId} is due within 3 days on ${minions(soon.length)}` : `${vulnerabilities(count)} due for a fix within 3 days`,
+      lines: [...lines, 'Upgrade the packages, or accept the risk to stop the clock.'],
+      severity: 'warning',
+      path: '/vulnerabilities?due=soon',
+    })
+  }
+  if (overdue.length) {
+    const { count, lines } = deadlineLines(overdue, (d) => `was due ${d}`)
+    out.push({
+      title: count === 1 ? `Fix for ${overdue[0].vulnId} is overdue on ${minions(overdue.length)}` : `${vulnerabilities(count)} past their fix deadline`,
+      lines,
+      severity: overdue.some((d) => d.severity === 'critical' || d.severity === 'high') ? 'error' : 'warning',
+      path: '/vulnerabilities?due=overdue',
+    })
+  }
+  return out
+}

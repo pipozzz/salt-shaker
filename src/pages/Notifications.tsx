@@ -22,6 +22,7 @@ const EVENT_SHORT: Record<NotifyEvent, string> = {
   vulns: 'Vulnerabilities',
   osquery: 'Query changes',
   acceptance: 'Risk acceptances',
+  deadline: 'Fix deadlines',
   approval: 'Approvals',
   change: 'Changes',
   schedule: 'Every scheduled run',

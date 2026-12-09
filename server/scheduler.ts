@@ -7,7 +7,7 @@ import { osqueryDiff, osqueryMessage } from './osquery'
 import { isDryRun } from './history'
 import type { Notifier } from './notify'
 import type { SaltService } from './salt'
-import { acceptanceMessages, complianceCounts, complianceMessage, driftedMinions, failureSummary, functionMessage, patchMessage, patchSummary, vulnMessage } from './summaries'
+import { acceptanceMessages, deadlineMessages, complianceCounts, complianceMessage, driftedMinions, failureSummary, functionMessage, patchMessage, patchSummary, vulnMessage } from './summaries'
 import { vulnScanSummary, type VulnService } from './vulns'
 import { loadWindows } from './windows'
 import { nextOpening, openingAt, type MaintenanceWindow } from '../src/lib/windows'
@@ -246,12 +246,14 @@ export class Scheduler {
 
   private acceptancesCheckedAt = 0
 
-  /** Announces accepted risks that end soon or have ended; every few minutes is plenty. */
+  /** Announces accepted risks that end soon or have ended, and fixes due soon or overdue; every few minutes is plenty. */
   async checkAcceptances(force = false) {
     if (!this.vulns || (!force && Date.now() - this.acceptancesCheckedAt < ACCEPTANCE_CHECK_MS)) return
     this.acceptancesCheckedAt = Date.now()
     const { soon, ended } = await this.vulns.acceptanceNotices()
     for (const msg of acceptanceMessages(soon, ended)) await this.notifier.emit('acceptance', msg)
+    const due = await this.vulns.deadlineNotices()
+    for (const msg of deadlineMessages(due.soon, due.overdue)) await this.notifier.emit('deadline', msg)
   }
 
   /** The returns of the schedule's run before `jid`, to compare a query's rows with. */

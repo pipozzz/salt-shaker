@@ -478,7 +478,7 @@ export const parseStoredArgs = (args: string | null): unknown[] => {
 // ---- automation (admin) ----
 
 export type ScheduleKind = 'compliance' | 'patches' | 'vulns' | 'osquery' | 'function' | 'runbook'
-export type NotifyEvent = 'drift' | 'patches' | 'vulns' | 'osquery' | 'acceptance' | 'approval' | 'change' | 'schedule' | 'job_failed' | 'pending_key' | 'minion_down' | 'report' | 'runbook'
+export type NotifyEvent = 'drift' | 'patches' | 'vulns' | 'osquery' | 'acceptance' | 'deadline' | 'approval' | 'change' | 'schedule' | 'job_failed' | 'pending_key' | 'minion_down' | 'report' | 'runbook'
 
 export interface Schedule {
   id: number
@@ -963,6 +963,8 @@ export interface VulnStatus {
   /** OSV.dev couldn't be reached; the report comes from what was cached */
   error: string | null
   unchecked: number
+  /** days to fix in once a fix is out, by severity; empty when fix deadlines are off */
+  deadlines: Partial<Record<Severity, number>>
 }
 
 export interface VulnMinion {
@@ -974,6 +976,9 @@ export interface VulnMinion {
   packages: number
   error: string | null
   counts: SeverityCounts
+  /** vulnerabilities past their fix deadline here, and due within 3 days */
+  overdue: number
+  dueSoon: number
 }
 
 export interface Vuln {
@@ -989,6 +994,9 @@ export interface VulnSummary extends Vuln {
   minions: number
   /** minions where a fixed version exists */
   fixable: number
+  /** the earliest fix deadline among its minions, and on how many it has passed */
+  dueAt: string | null
+  overdue: number
 }
 
 export interface VulnFinding extends Vuln {
@@ -996,6 +1004,8 @@ export interface VulnFinding extends Vuln {
   version: string
   binaries: string[]
   fixed: string | null
+  /** the fix deadline, when its severity has one and a fix is out */
+  dueAt: string | null
 }
 
 export interface VulnAffected {
@@ -1004,6 +1014,7 @@ export interface VulnAffected {
   version: string
   binaries: string[]
   fixed: string | null
+  dueAt: string | null
 }
 
 export interface VulnAcceptance {
@@ -1057,10 +1068,11 @@ export const vulns = {
   minions: () => request<VulnStatus & { minions: VulnMinion[] }>('/api/vulns?only=minions&wait=0'),
   minion: (id: string) => request<VulnStatus & { minion: VulnMinion; findings: VulnFinding[] }>(`/api/vulns/minions/${encodeURIComponent(id)}`),
   /** CSV of every finding matching the page's filters */
-  exportUrl: (f: { severity?: string; fix?: boolean; q?: string }) => {
+  exportUrl: (f: { severity?: string; fix?: boolean; due?: string; q?: string }) => {
     const p = new URLSearchParams()
     if (f.severity) p.set('severity', f.severity)
     if (f.fix) p.set('fix', '1')
+    if (f.due) p.set('due', f.due)
     if (f.q) p.set('q', f.q)
     const qs = p.toString()
     return `/api/vulns/export${qs ? `?${qs}` : ''}`

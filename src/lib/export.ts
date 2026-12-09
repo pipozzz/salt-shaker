@@ -102,14 +102,16 @@ export interface FindingRow {
   score: number | null
   fixed: string | null
   summary: string
+  /** the fix deadline, when its severity has one */
+  dueAt?: string | Date | null
 }
 
 /** Every vulnerability found, one row per minion and package, for spreadsheets and ticketing. */
 export function findingsCsv(rows: FindingRow[]) {
-  const out: unknown[][] = [['minion', 'os', 'package', 'installed_packages', 'installed_version', 'vulnerability', 'cves', 'severity', 'cvss', 'fixed_in', 'summary', 'inventory_at']]
+  const out: unknown[][] = [['minion', 'os', 'package', 'installed_packages', 'installed_version', 'vulnerability', 'cves', 'severity', 'cvss', 'fixed_in', 'fix_due', 'summary', 'inventory_at']]
   for (const r of rows) {
     const at = typeof r.scannedAt === 'string' ? r.scannedAt : r.scannedAt.toISOString()
-    out.push([r.minion, r.os ?? '', r.package, r.binaries.join(' '), r.version, r.id, r.cves.join(' '), r.severity, r.score === null ? '' : String(r.score), r.fixed ?? '', r.summary, at])
+    out.push([r.minion, r.os ?? '', r.package, r.binaries.join(' '), r.version, r.id, r.cves.join(' '), r.severity, r.score === null ? '' : String(r.score), r.fixed ?? '', r.dueAt ? (typeof r.dueAt === 'string' ? r.dueAt : r.dueAt.toISOString()).slice(0, 10) : '', r.summary, at])
   }
   return toCsv(out)
 }

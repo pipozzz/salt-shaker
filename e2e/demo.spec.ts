@@ -249,7 +249,7 @@ test('vulnerabilities are listed by severity and a fix opens Run with the upgrad
   const file = await download
   expect(file.suggestedFilename()).toMatch(/^vulnerabilities-\d{4}-\d{2}-\d{2}\.csv$/)
   const lines = (await readFile(await file.path(), 'utf8')).trim().split('\r\n')
-  expect(lines[0]).toBe('minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,summary,inventory_at')
+  expect(lines[0]).toBe('minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,fix_due,summary,inventory_at')
   expect(lines.slice(1).map((l) => l.split(',').slice(0, 3).join(','))).toEqual([
     'mon-01,rocky 9.4,sudo',
     'web-01,ubuntu 24.04,nginx',
@@ -272,6 +272,30 @@ test('vulnerabilities are listed by severity and a fix opens Run with the upgrad
   await expect(page.getByLabel('Target')).toHaveValue('web-01')
   await expect(page.getByLabel('Function')).toHaveValue('pkg.install')
   await expect(page.getByLabel('Arguments')).toHaveValue(`pkgs='["nginx","nginx-common"]' only_upgrade=True`)
+})
+
+test('fix deadlines show what is overdue and what is due soon, on Vulnerabilities and the Overview', async ({ page }) => {
+  await openDemo(page, '/')
+  // the openssl fix is overdue on the web servers, the sudo one on mon-01
+  await expect(page.getByText('2 vulnerabilities past their fix deadline')).toBeVisible()
+  await expect(page.getByRole('link', { name: /Critical & high vulns/ })).toContainText('2 overdue')
+  await page.getByRole('listitem').filter({ hasText: 'past their fix deadline' }).getByRole('link', { name: 'See them' }).click()
+  await expect(page).toHaveURL(/\/vulnerabilities\?due=overdue$/)
+  await expect(page.getByText('Past fix deadline', { exact: true }).first()).toBeVisible()
+  await expect(page.getByRole('row', { name: /DEMO-2026-0101/ })).toContainText(/overdue 2 d/)
+  await expect(page.getByRole('row', { name: /DEMO-2026-0187/ })).toContainText(/on 1/)
+  await expect(page.getByRole('row', { name: /DEMO-2026-0144/ })).toBeHidden()
+  // each minion's deadline, once a vulnerability is opened
+  await page.getByRole('button', { name: 'Show minions with DEMO-2026-0101' }).click()
+  await expect(page.getByRole('row', { name: /^db-01/ })).toContainText(/due in 2 d/)
+  await expect(page.getByRole('row', { name: /^web-01/ }).last()).toContainText(/overdue 2 d/)
+
+  await page.getByLabel('Fix deadline').selectOption('soon')
+  await expect(page).toHaveURL(/due=soon/)
+  await expect(page.getByText('Nothing matches')).toBeVisible()
+  await page.getByRole('button', { name: 'By minion' }).click()
+  await expect(page.getByRole('row', { name: /db-01/ })).toBeVisible()
+  await expect(page.getByRole('row', { name: /web-01/ })).toBeHidden()
 })
 
 test('the vulnerability trend shows each day on hover', async ({ page }) => {

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { masterHostFrom } from '../src/lib/master'
+import { parseFixDeadlines, type FixDeadlines } from './vulns'
 
 export interface Config {
   /** what this instance does: serve the UI and API (web), the background work (worker), or both */
@@ -35,6 +36,8 @@ export interface Config {
   historyDays: number
   /** How long audit entries are kept; 0 keeps them forever. */
   auditDays: number
+  /** days to fix a vulnerability in once its fix is out, by severity; empty turns fix deadlines off */
+  fixDeadlines: FixDeadlines
   /** Minutes between checks for minions that stopped responding; 0 turns the check off. */
   presenceMinutes: number
   /** risky: operators' commands that change minions need an admin's approval first */
@@ -137,6 +140,7 @@ export function loadConfig(): Config {
     metricsToken: process.env.METRICS_TOKEN?.trim() || null,
     historyDays: Math.max(1, Number(process.env.JOB_RETENTION_DAYS ?? 90) || 90),
     auditDays: Math.max(0, Math.floor(Number(process.env.AUDIT_RETENTION_DAYS ?? 0)) || 0),
+    fixDeadlines: parseFixDeadlines(process.env.FIX_DEADLINE_DAYS),
     presenceMinutes: Math.max(0, Number(process.env.PRESENCE_CHECK_MINUTES ?? 5) || 0),
     approval: process.env.APPROVAL_REQUIRED === 'risky' ? 'risky' : 'off',
     slackSigningSecret: process.env.SLACK_SIGNING_SECRET?.trim() || null,

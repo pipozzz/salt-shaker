@@ -12,6 +12,7 @@ export const EVENTS = {
   vulns: 'A scheduled vulnerability scan found critical or high vulnerabilities with a fix',
   osquery: "A scheduled osquery query's results changed since its last run",
   acceptance: 'An accepted vulnerability risk ends within 3 days, or has ended',
+  deadline: 'A vulnerability is due for a fix within 3 days, or past its fix deadline',
   approval: 'A change is waiting for an admin to approve it',
   change: 'A change finished, was stopped by failures, or failed to start',
   schedule: 'Any scheduled run finished',

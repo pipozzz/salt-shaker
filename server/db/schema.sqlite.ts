@@ -249,6 +249,23 @@ export const vulnAcceptance = sqliteTable('vuln_acceptance', {
   endedNotifiedAt: integer('ended_notified_at', { mode: 'timestamp_ms' }),
 })
 
+/**
+ * Since when each fixable vulnerability is known on each minion with its fix available: the clock
+ * for its fix deadline. A row goes when a successful scan no longer finds it there.
+ */
+export const vulnFix = sqliteTable(
+  'vuln_fix',
+  {
+    vulnId: text('vuln_id').notNull(),
+    minion: text('minion').notNull(),
+    since: integer('since', { mode: 'timestamp_ms' }).notNull(),
+    // when the "due soon" and "overdue" notifications went out, so each goes out once
+    warnedAt: integer('warned_at', { mode: 'timestamp_ms' }),
+    overdueNotifiedAt: integer('overdue_notified_at', { mode: 'timestamp_ms' }),
+  },
+  (t) => [primaryKey({ columns: [t.vulnId, t.minion] }), index('vuln_fix_minion').on(t.minion)],
+)
+
 /** The last vulnerability report built, so a restarted server shows it while it builds a new one. */
 export const vulnReport = sqliteTable('vuln_report', {
   id: text('id').primaryKey(),

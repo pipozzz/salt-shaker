@@ -245,6 +245,41 @@ export type AcceptanceNotice = Acceptance & { severity: Severity | null; minions
 /** how long before an acceptance ends that it's announced */
 export const ACCEPTANCE_WARNING_MS = 3 * 86400_000
 
+/** Days to fix a vulnerability in once its fix is out, by severity; a severity left out has no deadline. */
+export type FixDeadlines = Partial<Record<Severity, number>>
+export const DEFAULT_FIX_DEADLINES = 'critical:7,high:30'
+/** how long before a fix deadline it's announced */
+export const DEADLINE_WARNING_MS = 3 * 86400_000
+
+/** FIX_DEADLINE_DAYS, e.g. "critical:7,high:30,medium:90"; "off" turns fix deadlines off. */
+export function parseFixDeadlines(value: string | undefined): FixDeadlines {
+  const v = (value ?? DEFAULT_FIX_DEADLINES).trim().toLowerCase()
+  if (!v || v === 'off') return {}
+  const out: FixDeadlines = {}
+  for (const part of v.split(',').map((p) => p.trim()).filter(Boolean)) {
+    const m = /^([a-z]+)\s*[:=]\s*(\d+)$/.exec(part)
+    if (!m || !(SEVERITIES as readonly string[]).includes(m[1]) || +m[2] < 1 || +m[2] > 3650)
+      throw new Error(`FIX_DEADLINE_DAYS: "${part}" isn't severity:days, e.g. critical:7,high:30 (${SEVERITIES.join(', ')}; 1 to 3650 days), or off`)
+    out[m[1] as Severity] = +m[2]
+  }
+  return out
+}
+
+/** When a vulnerability known with its fix since `since` is due, or null when its severity has no deadline. */
+export function fixDueAt(deadlines: FixDeadlines, severity: Severity, since: Date): Date | null {
+  const days = deadlines[severity]
+  return days ? new Date(+since + days * 86400_000) : null
+}
+
+/** One vulnerability on one minion whose fix deadline is near or past. */
+export interface DeadlineNotice {
+  vulnId: string
+  severity: Severity
+  package: string
+  minion: string
+  dueAt: Date
+}
+
 /** The report without the accepted vulnerabilities. */
 export function withoutAccepted(report: VulnReport, accepted: Map<string, Acceptance>): VulnReport {
   if (!accepted.size) return report
@@ -387,6 +422,8 @@ export interface VulnServiceOptions {
    * the one a worker saved and picks up each new one
    */
   builds?: boolean
+  /** days to fix a vulnerability in once its fix is out, by severity */
+  fixDeadlines?: FixDeadlines
 }
 
 /**
@@ -404,6 +441,7 @@ export class VulnService {
   private minions: () => Promise<string[] | null>
   private now: () => number
   private builds: boolean
+  readonly fixDeadlines: FixDeadlines
   /** parsed inventories by `jid|minion`, so a rebuild only reads new ones */
   private parsed = new Map<string, Parsed>()
 
@@ -419,6 +457,7 @@ export class VulnService {
     this.minions = opts.minions ?? (async () => null)
     this.now = opts.now ?? Date.now
     this.builds = opts.builds ?? true
+    this.fixDeadlines = opts.fixDeadlines ?? {}
   }
 
   private watching: ReturnType<typeof setInterval> | null = null
@@ -437,6 +476,11 @@ export class VulnService {
   unwatch() {
     if (this.watching) clearInterval(this.watching)
     this.watching = null
+  }
+
+  /** The service's clock, so callers compare due dates with the time they were made with. */
+  clock() {
+    return this.now()
   }
 
   /** Acceptances that haven't expired, by vulnerability id. */
@@ -513,6 +557,8 @@ export class VulnService {
     }
     // the daily totals are written where the report is built
     if (this.builds) await this.record(this.view.report, this.view.totals).catch((e) => console.warn('vulns: recording the daily totals failed', e))
+    // and so is since when each fix is out, accepted vulnerabilities included: their clock keeps running
+    if (this.builds) await this.track(got.report).catch((e) => console.warn('vulns: tracking fixes failed', e))
     return { ...got, all: got.report, report: this.view.report, accepted }
   }
 
@@ -529,6 +575,131 @@ export class VulnService {
     const t = this.schema.vulnDaily
     await this.db.insert(t).values({ day, ...totals }).onConflictDoUpdate({ target: t.day, set: totals })
     this.recorded = key
+  }
+
+  /** the report vuln_fix was last brought in step with */
+  private tracked: VulnReport | null = null
+
+  /**
+   * Keeps vuln_fix in step with the report: a fixable vulnerability seen on a minion for the first
+   * time starts its clock, one a successful scan no longer finds there (upgraded, or the fix
+   * withdrawn) stops it, and so does a minion dropping out of the report. A failed scan changes
+   * nothing, nor does a report built while OSV.dev couldn't be reached.
+   */
+  private async track(report: VulnReport) {
+    if (report.error || report === this.tracked) return
+    const t = this.schema.vulnFix
+    const rows = await this.db.select({ vulnId: t.vulnId, minion: t.minion }).from(t)
+    const have = new Set(rows.map((r) => `${r.vulnId}|${r.minion}`))
+    const want = new Set<string>()
+    const scanned = new Set<string>()
+    const present = new Set(report.minions.map((m) => m.minion))
+    const since = new Date(this.now())
+    const added: Array<{ vulnId: string; minion: string; since: Date }> = []
+    for (const m of report.minions) {
+      if (m.error) continue
+      scanned.add(m.minion)
+      for (const f of m.findings) {
+        const k = `${f.vuln.id}|${m.minion}`
+        if (!f.fixed || want.has(k)) continue
+        want.add(k)
+        if (!have.has(k)) added.push({ vulnId: f.vuln.id, minion: m.minion, since })
+      }
+    }
+    for (const c of chunks(added, 200)) {
+      await this.db.insert(t).values(c).onConflictDoNothing()
+      await yieldToLoop()
+    }
+    const gone = new Map<string, string[]>()
+    for (const r of rows) if (!want.has(`${r.vulnId}|${r.minion}`) && (scanned.has(r.minion) || !present.has(r.minion))) gone.set(r.minion, [...(gone.get(r.minion) ?? []), r.vulnId])
+    for (const [minion, ids] of gone) for (const c of chunks(ids, 200)) await this.db.delete(t).where(and(eq(t.minion, minion), inArray(t.vulnId, c)))
+    this.tracked = report
+    this.fixCache = null
+  }
+
+  private fixCache: { at: number; rows: Promise<Map<string, Schema['vulnFix']['$inferSelect']>> } | null = null
+
+  /** Since when each fix is out, by `vulnId|minion`; reused for a few seconds. */
+  private fixes() {
+    if (this.fixCache && this.now() - this.fixCache.at < SCANS_TTL_MS) return this.fixCache.rows
+    const rows = this.db
+      .select()
+      .from(this.schema.vulnFix)
+      .then((list) => new Map(list.map((r) => [`${r.vulnId}|${r.minion}`, r])))
+    this.fixCache = { at: this.now(), rows }
+    rows.catch(() => {
+      if (this.fixCache?.rows === rows) this.fixCache = null
+    })
+    return rows
+  }
+
+  /**
+   * The fix deadline of every fixable finding in `report` whose severity has one, by
+   * `vulnId|minion`. A finding the tracking hasn't caught up with yet has none.
+   */
+  async dueDates(report: VulnReport | null): Promise<Map<string, Date>> {
+    const out = new Map<string, Date>()
+    if (!report || !Object.keys(this.fixDeadlines).length) return out
+    const fixes = await this.fixes()
+    for (const m of report.minions) {
+      for (const f of m.findings) {
+        const k = `${f.vuln.id}|${m.minion}`
+        const row = f.fixed ? fixes.get(k) : undefined
+        const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
+        if (due) out.set(k, due)
+      }
+    }
+    return out
+  }
+
+  /** Distinct vulnerabilities past their fix deadline on some minion, accepted ones left out; null when deadlines are off. */
+  async overdueCount(): Promise<number | null> {
+    if (!Object.keys(this.fixDeadlines).length) return null
+    const { report } = await this.get(3000, { stale: true })
+    const now = this.now()
+    const ids = new Set<string>()
+    for (const [k, due] of await this.dueDates(report)) if (+due <= now) ids.add(k.slice(0, k.lastIndexOf('|')))
+    return ids.size
+  }
+
+  /**
+   * Fixable vulnerabilities due within three days, and those past due, that nobody was told about
+   * yet; accepted ones are left out. Each is claimed in the database first, so it's announced
+   * once, by one server instance.
+   */
+  async deadlineNotices(): Promise<{ soon: DeadlineNotice[]; overdue: DeadlineNotice[] }> {
+    const soon: DeadlineNotice[] = []
+    const overdue: DeadlineNotice[] = []
+    if (!Object.keys(this.fixDeadlines).length) return { soon, overdue }
+    const { report } = await this.get(0, { stale: true })
+    if (!report) return { soon, overdue }
+    const t = this.schema.vulnFix
+    this.fixCache = null
+    const fixes = await this.fixes()
+    const now = this.now()
+    const seen = new Set<string>()
+    for (const m of report.minions) {
+      if (m.error) continue
+      for (const f of m.findings) {
+        const k = `${f.vuln.id}|${m.minion}`
+        const row = f.fixed && !seen.has(k) ? fixes.get(k) : undefined
+        const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
+        if (!row || !due) continue
+        seen.add(k)
+        const notice = { vulnId: f.vuln.id, severity: f.vuln.severity, package: f.package, minion: m.minion, dueAt: due }
+        const mine = and(eq(t.vulnId, row.vulnId), eq(t.minion, row.minion))
+        if (+due <= now && !row.overdueNotifiedAt) {
+          const claimed = await this.db.update(t).set({ overdueNotifiedAt: new Date(now) }).where(and(mine, isNull(t.overdueNotifiedAt))).returning({ id: t.vulnId })
+          if (claimed.length) overdue.push(notice)
+        } else if (+due > now && +due - now <= DEADLINE_WARNING_MS && !row.warnedAt) {
+          const claimed = await this.db.update(t).set({ warnedAt: new Date(now) }).where(and(mine, isNull(t.warnedAt))).returning({ id: t.vulnId })
+          if (claimed.length) soon.push(notice)
+        }
+      }
+    }
+    if (soon.length || overdue.length) this.fixCache = null
+    const order = (a: DeadlineNotice, b: DeadlineNotice) => a.vulnId.localeCompare(b.vulnId) || a.minion.localeCompare(b.minion, undefined, { numeric: true })
+    return { soon: soon.sort(order), overdue: overdue.sort(order) }
   }
 
   /**

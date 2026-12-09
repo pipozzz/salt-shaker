@@ -20,7 +20,7 @@ const QUIET_DAYS = 30
 export { reportMessage, type ReportStats }
 
 /** The numbers for the seven days up to `now`, from what the server keeps. */
-export async function reportStats(db: Db, schema: Schema, accepted: string[], now = new Date()): Promise<ReportStats> {
+export async function reportStats(db: Db, schema: Schema, accepted: string[], now = new Date(), overdue: number | null = null): Promise<ReportStats> {
   const from = new Date(+now - 7 * DAY)
   const { job, jobReturn, change, vulnDaily, auditLog, minionSeen } = schema
 
@@ -64,7 +64,7 @@ export async function reportStats(db: Db, schema: Schema, accepted: string[], no
     minions: { accepted: accepted.length, notAnswering, quiet },
     jobs: { run: Number(run), failed: Number(failed) },
     changes: { done: byStatus.done ?? 0, stopped: (byStatus.stopped ?? 0) + (byStatus.failed ?? 0), waiting: Number(waiting) },
-    vulns: latest ? { critical: latest.critical, high: latest.high, fixable: latest.fixable, criticalBefore: base?.critical ?? null, highBefore: base?.high ?? null } : null,
+    vulns: latest ? { critical: latest.critical, high: latest.high, fixable: latest.fixable, criticalBefore: base?.critical ?? null, highBefore: base?.high ?? null, overdue } : null,
     commands: { count: Number(commands.count), people: Number(commands.people) },
   }
 }
@@ -87,6 +87,8 @@ interface Deps {
   schema: Schema
   accepted: () => Promise<string[] | null>
   send: (msg: Message) => Promise<unknown>
+  /** distinct vulnerabilities past their fix deadline now; null when deadlines are off */
+  overdue?: () => Promise<number | null>
   now?: () => Date
 }
 
@@ -136,7 +138,8 @@ export class WeeklyReport {
   async stats(now = this.now()) {
     const accepted = await this.d.accepted()
     if (!accepted) throw new Error("The master didn't list its minions")
-    return reportStats(this.d.db, this.d.schema, accepted, now)
+    const overdue = this.d.overdue ? await this.d.overdue().catch(() => null) : null
+    return reportStats(this.d.db, this.d.schema, accepted, now, overdue)
   }
 
   async message(now = this.now()) {

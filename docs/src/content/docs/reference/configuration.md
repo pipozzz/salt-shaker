@@ -32,6 +32,7 @@ The server is configured with environment variables.
 | `PRESENCE_CHECK_MINUTES` | `5` | how often the server checks which minions respond, for the *Minions down* alert and the last-answered dates behind *Quiet for a while* on the Keys page, and for who shows as down on Minions, Map and Overview; `0` turns the alert and the dates off, and who responds is then checked every 5 minutes |
 | `TZ` | `UTC` in the image | time zone for [schedules](/salt-shaker/guide/schedules/) and the [weekly report](/salt-shaker/guide/schedules/#weekly-report), e.g. `Europe/Bratislava` |
 | `PASSWORD_LOGIN` | `all` | `admins` allows passwords for admins only, as a break-glass next to [SSO](/salt-shaker/deploy/sso/) |
+| `FIX_DEADLINE_DAYS` | `critical:7,high:30` | days to fix a vulnerability in once a fix is out, by severity (`critical`, `high`, `medium`, `low`, `unknown`), e.g. `critical:3,high:14,medium:90`; `off` for no [fix deadlines](/salt-shaker/guide/vulnerabilities/#fix-deadlines) |
 | `OSV_API_URL` | `https://api.osv.dev` | where the [vulnerability check](/salt-shaker/guide/vulnerabilities/) asks about packages; another server with the OSV API works too |
 | `METRICS_TOKEN` | off | bearer token for the Prometheus endpoint `/metrics`, see [Monitoring](/salt-shaker/deploy/monitoring/) |
 | `STATIC_DIR` | `./dist` | where the built UI is served from |

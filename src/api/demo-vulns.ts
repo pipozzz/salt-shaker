@@ -126,19 +126,48 @@ const COMMON: Array<[string, string, string, string[]]> = [
 
 const LEVELS: Severity[] = ['critical', 'high', 'medium', 'low', 'unknown']
 const RANK = Object.fromEntries(LEVELS.map((s, i) => [s, i])) as Record<Severity, number>
-const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0 })
+/** the server's default FIX_DEADLINE_DAYS */
+const DEADLINES: Partial<Record<Severity, number>> = { critical: 7, high: 30 }
+const DAY = 86400_000
+// days since each fix came out, by `id|minion`: the openssl fix is overdue on the web servers and
+// due soon on db-01, the sudo one overdue on mon-01; the rest came out two days ago
+const FIX_SINCE: Record<string, number> = {
+  'DEMO-2026-0101|web-01': 9,
+  'DEMO-2026-0101|web-02': 9,
+  'DEMO-2026-0101|db-01': 5,
+  'DEMO-2026-0144|web-01': 12,
+  'DEMO-2026-0187|web-01': 20,
+  'DEMO-2026-0187|web-02': 20,
+  'DEMO-2026-0187|worker-01': 20,
+  'DEMO-2026-0187|mon-01': 33,
+}
+/** The fix deadline of a vulnerability on a minion; none without a fix, or once it's accepted. */
+function dueAt(v: DemoVuln, minion: string, fixed: string | null): string | null {
+  const days = DEADLINES[v.severity]
+  if (!fixed || !days || accepted.has(v.id)) return null
+  return new Date(Date.now() - (FIX_SINCE[`${v.id}|${minion}`] ?? 2) * DAY + days * DAY).toISOString()
+}
+const isOverdue = (at: string | null) => !!at && Date.parse(at) <= Date.now()
+const isDueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && Date.parse(at) - Date.now() <= 3 * DAY
+
+const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0, deadlines: DEADLINES })
 const fields = ({ id, cves, severity, score, summary }: Vuln): Vuln => ({ id, cves, severity, score, summary })
 
 function minionRow(minion: string): VulnMinion {
   const s = SCANNED[minion]
   const counts = Object.fromEntries([...LEVELS, 'fixable'].map((k) => [k, 0])) as SeverityCounts
+  let overdue = 0
+  let dueSoon = 0
   for (const v of visible()) {
     const hit = v.hits.find((h) => h[0] === minion)
     if (!hit) continue
     counts[v.severity]++
     if (hit[2]) counts.fixable++
+    const due = dueAt(v, minion, hit[2])
+    if (isOverdue(due)) overdue++
+    if (isDueSoon(due)) dueSoon++
   }
-  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, packages: s.packages, error: null, counts }
+  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, packages: s.packages, error: null, counts, overdue, dueSoon }
 }
 
 /** accepted in this browser session; the demo forgets them on reload */
@@ -149,7 +178,10 @@ const delay = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 150))
 
 export const demoVulns = {
   report: () => {
-    const list: VulnSummary[] = visible().map((v) => ({ ...fields(v), packages: [v.package], minions: v.hits.length, fixable: v.hits.filter((h) => h[2]).length }))
+    const list: VulnSummary[] = visible().map((v) => {
+      const dues = v.hits.map((h) => dueAt(v, h[0], h[2])).filter((d): d is string => !!d)
+      return { ...fields(v), packages: [v.package], minions: v.hits.length, fixable: v.hits.filter((h) => h[2]).length, dueAt: dues.sort()[0] ?? null, overdue: dues.filter(isOverdue).length }
+    })
     list.sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.minions - a.minions)
     const acc: VulnAccepted[] = [...accepted].map(([id, a]) => {
       const v = DEMO.find((x) => x.id === id)!
@@ -160,18 +192,18 @@ export const demoVulns = {
   minions: () => delay({ ...status(), minions: Object.keys(SCANNED).sort().map(minionRow) }),
   minion: (id: string) => {
     if (!SCANNED[id]) return Promise.reject(new Error('This minion has no inventory yet'))
-    const findings: VulnFinding[] = visible().flatMap((v) => v.hits.filter((h) => h[0] === id).map(([, version, fixed, binaries]) => ({ ...fields(v), package: v.package, version, fixed, binaries })))
+    const findings: VulnFinding[] = visible().flatMap((v) => v.hits.filter((h) => h[0] === id).map(([, version, fixed, binaries]) => ({ ...fields(v), package: v.package, version, fixed, binaries, dueAt: dueAt(v, id, fixed) })))
     return delay({ ...status(), minion: minionRow(id), findings })
   },
   /** every finding, for the CSV export */
   findings: (): FindingRow[] =>
-    visible().flatMap((v) => v.hits.map(([minion, version, fixed, binaries]) => ({ minion, os: SCANNED[minion].os, scannedAt: minionRow(minion).scannedAt, package: v.package, binaries, version, ...fields(v), fixed }))).sort(
+    visible().flatMap((v) => v.hits.map(([minion, version, fixed, binaries]) => ({ minion, os: SCANNED[minion].os, scannedAt: minionRow(minion).scannedAt, package: v.package, binaries, version, ...fields(v), fixed, dueAt: dueAt(v, minion, fixed) }))).sort(
       (a, b) => a.minion.localeCompare(b.minion) || RANK[a.severity] - RANK[b.severity],
     ),
   byId: (id: string) => {
     const v = DEMO.find((x) => x.id === id)
     if (!v) return Promise.reject(new Error('Not found on any minion'))
-    const minions: VulnAffected[] = v.hits.map(([minion, version, fixed, binaries]) => ({ minion, package: v.package, version, fixed, binaries }))
+    const minions: VulnAffected[] = v.hits.map(([minion, version, fixed, binaries]) => ({ minion, package: v.package, version, fixed, binaries, dueAt: dueAt(v, minion, fixed) }))
     return delay({ ...status(), vuln: fields(v), minions, acceptance: accepted.get(id) ?? null })
   },
   fixes: (_wait = 0) => {

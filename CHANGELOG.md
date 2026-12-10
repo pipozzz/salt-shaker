@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.54.0
+
+**Vulnerabilities**
+
+- **Fix deadlines**: a fixable vulnerability now has a deadline to be fixed by, counted from when a report first finds it on a minion with a fixed version available: 7 days for critical and 30 for high by default. Set `FIX_DEADLINE_DAYS` (for example `critical:7,high:30,medium:90`, or `off`) to change them. The Vulnerabilities page has a **Fix due** column, a **Past fix deadline** count and a filter for what is overdue or due within 3 days. A minion's row says how many are overdue, and the CSV export has a `fix_due` column. See [Fix deadlines](https://pipozzz.github.io/salt-shaker/guide/vulnerabilities/#fix-deadlines).
+- The **Fix deadlines** notification tells you once when a fix is due within 3 days, and once when it's past its deadline. The Overview shows overdue fixes, as critical when a critical one is overdue, and the weekly report counts them.
+
+**Upgrading**
+
+- Adds the `vuln_fix` table; the migrations run on start. Deadlines count from the first scan after upgrading.
+
 ## 1.53.0
 
 **Changes**

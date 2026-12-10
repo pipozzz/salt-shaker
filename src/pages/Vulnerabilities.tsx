@@ -271,7 +271,7 @@ export function VulnerabilitiesPage() {
   const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fixOnly, due: due ?? undefined, q: query || undefined }
   const filtered = filter !== 'all' || fixOnly || !!due || !!query
   // fix deadlines, when the server sets them (FIX_DEADLINE_DAYS)
-  const deadlines = Object.entries(data?.deadlines ?? {})
+  const deadlines = LEVELS.flatMap((l) => (data?.deadlines?.[l] != null ? [[l, data.deadlines[l]] as const] : []))
   const overdueCount = all.filter((v) => v.overdue > 0).length
   const soonCount = all.filter((v) => !v.overdue && dueSoon(v.dueAt)).length
   const run = scan.run
@@ -481,6 +481,27 @@ export function VulnerabilitiesPage() {
             )}
           </Card>
           {data.builtAt && <p className="mt-3 text-xs text-zinc-500 dark:text-zinc-400">Checked against OSV.dev {relTime(new Date(data.builtAt))}.</p>}
+          {data.deadlines && (
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400" data-testid="fix-deadlines">
+              {deadlines.length > 0 ? (
+                <>
+                  Fix deadlines, from when a fix is out:{' '}
+                  {deadlines.map(([s, d], i) => (
+                    <span key={s}>
+                      {i > 0 && ' · '}
+                      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                        {s} {d} {d === 1 ? 'day' : 'days'}
+                      </span>
+                    </span>
+                  ))}
+                  .{' '}
+                </>
+              ) : (
+                'Fix deadlines are off. '
+              )}
+              <span className="font-mono">FIX_DEADLINE_DAYS</span> on the server sets them.
+            </p>
+          )}
         </>
       )}
     </>

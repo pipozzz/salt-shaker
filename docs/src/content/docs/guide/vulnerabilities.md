@@ -51,6 +51,7 @@ With the server, each vulnerability gets a deadline to be fixed by, counted from
 
 - The clock starts the first time a report finds the vulnerability on a minion with a fixed version available, and stops once a successful scan no longer finds it there, because the package was upgraded. A failed scan doesn't stop it. Vulnerabilities already in the fleet when you upgrade Salt Shaker start counting then.
 - **By vulnerability** has a **Fix due** column with the earliest deadline among its minions: *overdue 2 d* in red, *due in 2 d* in amber within 3 days, the date otherwise. Open a vulnerability, or a minion, to see each minion's deadline. **By minion** counts the overdue ones per minion.
+- Below the list, the page says which deadlines the server sets, or that they're off.
 - **Past fix deadline** counts the overdue vulnerabilities above the list, and the deadline filter shows just those, or those due within 3 days.
 - The [Overview](/salt-shaker/guide/overview/) lists overdue vulnerabilities, as critical when a critical one is overdue, and those due within 3 days.
 - The **Fix deadlines** [notification](/salt-shaker/guide/schedules/#notifications) tells you 3 days before, and once more when a deadline has passed, per vulnerability and minion. The [weekly report](/salt-shaker/guide/schedules/#weekly-report) counts the overdue ones.

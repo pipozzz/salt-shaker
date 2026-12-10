@@ -289,6 +289,8 @@ test('fix deadlines show what is overdue and what is due soon, on Vulnerabilitie
   await page.getByRole('button', { name: 'Show minions with DEMO-2026-0101' }).click()
   await expect(page.getByRole('row', { name: /^db-01/ })).toContainText(/due in 2 d/)
   await expect(page.getByRole('row', { name: /^web-01/ }).last()).toContainText(/overdue 2 d/)
+  // the deadlines the server sets
+  await expect(page.getByTestId('fix-deadlines')).toHaveText('Fix deadlines, from when a fix is out: critical 7 days · high 30 days. FIX_DEADLINE_DAYS on the server sets them.')
 
   await page.getByLabel('Fix deadline').selectOption('soon')
   await expect(page).toHaveURL(/due=soon/)

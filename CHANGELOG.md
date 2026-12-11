@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.55.0
+
+**Results**
+
+- **Known errors explained, with the repair**: when a minion returns "dpkg was interrupted", the results of Run, a job, Patches and runbooks say so above the list, with the minions it hit. **Repair dpkg on N** opens Run with `cmd.run 'dpkg --force-confold --configure -a'` (with `DEBIAN_FRONTEND=noninteractive`) on just those minions, for those who may run `cmd.run`. When another apt holds the dpkg lock, the note says to wait and run again. A change's page shows the same note, and a minion's page has a **Repair dpkg** button when its last package or state run failed on it, with a badge on that job. See [Run](https://pipozzz.github.io/salt-shaker/guide/run/).
+- A job's page now counts a command that exits with a non-zero code as failed, also for **Retry failed**.
+- **Run again** and **Retry** keep JSON arguments with spaces, such as `env`, as one argument.
+
+**Vulnerabilities**
+
+- The Vulnerabilities page says which fix deadlines the server sets, or that they are off, and that `FIX_DEADLINE_DAYS` changes them.
+
+**Upgrading**
+
+- No database migrations.
+
 ## 1.54.0
 
 **Vulnerabilities**

@@ -2,6 +2,7 @@ import type { FailureGroup } from '../lib/failures'
 import type { ReportMessage, ReportStats } from '../lib/report'
 import type { MaintenanceWindow } from '../lib/windows'
 import type { ResolvedStep, RunbookInput } from '../lib/runbook'
+import type { KnownErrorId } from '../lib/known-errors'
 import { streamEvents } from './sse'
 import { SaltError, type Grains, type Lowstate, type SaltEvent, type Session, type Transport } from './types'
 
@@ -402,6 +403,8 @@ export interface MinionJob {
   retcode: number | null
   success: boolean | null
   summary: string | null
+  /** the known error it returned, such as an interrupted dpkg */
+  known?: KnownErrorId | null
 }
 
 /** How a job ended on one minion. Dry runs with pending changes count as drift. */
@@ -713,7 +716,8 @@ export const changes = {
   /** newest first, a page at a time; the first page also brings every change waiting for approval */
   list: (opts: { before?: number } = {}) =>
     request<{ changes: Change[]; more: boolean; waiting: Change[]; approval: 'off' | 'risky' }>(`/api/changes${opts.before ? `?before=${opts.before}` : ''}`),
-  get: (id: number) => request<{ change: Change; outcome: Record<string, MinionOutcome> }>(`/api/changes/${id}`),
+  /** `known`: the known error a failed minion returned, such as an interrupted dpkg */
+  get: (id: number) => request<{ change: Change; outcome: Record<string, MinionOutcome>; known?: Record<string, KnownErrorId> }>(`/api/changes/${id}`),
   create: (c: ChangeInput) => send<{ change: Change }>('POST', '/api/changes', c),
   approve: (id: number, note?: string) => send('POST', `/api/changes/${id}/approve`, { note }),
   reject: (id: number, note: string) => send('POST', `/api/changes/${id}/reject`, { note }),

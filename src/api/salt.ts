@@ -370,7 +370,10 @@ export function formatArgs(args: unknown[]) {
 function fmtValue(v: unknown) {
   if (typeof v === 'boolean') return v ? 'True' : 'False'
   if (typeof v === 'string') return /\s/.test(v) ? `'${v}'` : v
-  return typeof v === 'object' ? JSON.stringify(v) : String(v)
+  if (typeof v !== 'object' || v === null) return String(v)
+  // quoted when it has spaces, so it reads back as one value
+  const json = JSON.stringify(v)
+  return /\s/.test(json) && !json.includes("'") ? `'${json}'` : json
 }
 
 /** Compares Salt versions like "3007.1", "3006.9" or "3007.17rc1" numerically: <0, 0, >0. */

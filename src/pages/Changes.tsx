@@ -9,6 +9,8 @@ import { WindowNotice } from '../components/Windows'
 import { CHANGE_STATUS, changeTarget, useChangesApi } from '../lib/changes'
 import { relTime } from '../lib/format'
 import { useAsync } from '../lib/hooks'
+import { KnownErrorNote } from '../components/ResultView'
+import { KNOWN_ERRORS, type KnownErrorId } from '../lib/known-errors'
 import { useCan, useSession } from '../lib/session'
 
 const ACTIVE = ['pending', 'queued', 'running']
@@ -177,6 +179,13 @@ export function ChangeDetailPage() {
   const canDecide = c.status === 'pending' && isAdmin && !mine
   const canStop = ACTIVE.includes(c.status) && (isAdmin || mine)
   const outcome = data.outcome
+  // failed minions by the known error they returned, such as an interrupted dpkg
+  const known = (Object.keys(KNOWN_ERRORS) as KnownErrorId[]).flatMap((k) => {
+    const minions = Object.keys(data.known ?? {})
+      .filter((m) => data.known![m] === k)
+      .sort()
+    return minions.length ? [{ error: KNOWN_ERRORS[k], minions }] : []
+  })
   const counts = Object.values(outcome).reduce<Record<MinionOutcome, number>>((n, o) => ({ ...n, [o]: n[o] + 1 }), { ok: 0, failed: 0, running: 0, waiting: 0 })
   const s = CHANGE_STATUS[c.status]
   // run it again from Run, as a change with the same batches; on everything, or on the minions it didn't get through
@@ -311,6 +320,13 @@ export function ChangeDetailPage() {
               .map((k) => `${counts[k]} ${OUTCOME[k].label}`)
               .join(' · ')}
           />
+          {known.length > 0 && (
+            <div className="space-y-2 px-4 pt-4">
+              {known.map((k) => (
+                <KnownErrorNote key={k.error.id} error={k.error} minions={k.minions} reason={k.error.repair && `${k.error.repair.reason}, after change #${c.id}`} />
+              ))}
+            </div>
+          )}
           <ul className="flex flex-wrap gap-1.5 p-4">
             {c.minions.map((m) => (
               <li key={m}>

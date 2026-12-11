@@ -1,19 +1,25 @@
 import clsx from 'clsx'
-import { CheckCircle2, ChevronRight, Layers, Play, CircleDashed, Clock, Download, Loader2, RotateCcw, XCircle } from 'lucide-react'
+import { CheckCircle2, ChevronRight, Layers, Play, CircleDashed, Clock, Download, Loader2, RotateCcw, Wrench, XCircle } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { JsonView } from './JsonView'
 import { groupByOutput, type OutputGroup } from '../lib/group'
 import { asStates, isFailure, stateSummary } from '../lib/states'
 import { download, resultsCsv, resultsJson, retryTargets } from '../lib/export'
 import { usePaged } from '../lib/hooks'
+import { knownErrors, repairUrl, type KnownError } from '../lib/known-errors'
+import { useCan } from '../lib/session'
 import { Badge, Button, CopyButton, ShowMore, Tabs } from './ui'
 
 type Show = 'all' | 'failed' | 'waiting'
 
-/** `onRunOn` (when the viewer may run the job) opens Run on a group's minions. */
-export function ResultView({ results, expected, onRunOn }: { results: Record<string, unknown>; expected?: string[]; onRunOn?: (minions: string[]) => void }) {
+/**
+ * `onRunOn` (when the viewer may run the job) opens Run on a group's minions. `alsoFailed` are
+ * minions that failed by their retcode, whatever their return says.
+ */
+export function ResultView({ results, expected, onRunOn, alsoFailed = NONE }: { results: Record<string, unknown>; expected?: string[]; onRunOn?: (minions: string[]) => void; alsoFailed?: string[] }) {
   const ids = useMemo(() => [...new Set([...(expected ?? []), ...Object.keys(results)])].sort(), [expected, results])
-  const failed = useMemo(() => ids.filter((id) => id in results && isFailure(results[id])), [ids, results])
+  const failed = useMemo(() => ids.filter((id) => id in results && (isFailure(results[id]) || alsoFailed.includes(id))), [ids, results, alsoFailed])
   const waiting = ids.filter((id) => !(id in results))
   const [show, setShow] = useState<Show>('all')
   const list = show === 'failed' ? failed : show === 'waiting' ? waiting : ids
@@ -22,12 +28,17 @@ export function ResultView({ results, expected, onRunOn }: { results: Record<str
   const paged = usePaged(ordered, show, 50)
   const many = ids.length > 10
   // minions that returned the same thing, e.g. one package version across the fleet
-  const groups = useMemo(() => groupByOutput(results), [results])
+  const groups = useMemo(() => groupByOutput(results, alsoFailed), [results, alsoFailed])
+  // errors whose cause and fix are known, e.g. an interrupted dpkg
+  const known = useMemo(() => knownErrors(results), [results])
   const [byOutput, setByOutput] = useState(false)
   const grouped = byOutput && groups
 
   return (
     <div className="space-y-2">
+      {known.map((k) => (
+        <KnownErrorNote key={k.error.id} error={k.error} minions={k.minions} />
+      ))}
       {groups && (
         <div className="flex flex-wrap items-center gap-3 pb-1 text-sm">
           <Tabs
@@ -66,7 +77,7 @@ export function ResultView({ results, expected, onRunOn }: { results: Record<str
       {!grouped && (
         <>
           {paged.visible.map((id) => (
-            <MinionResult key={id} id={id} returned={id in results} ret={results[id]} defaultOpen={ids.length <= 3} />
+            <MinionResult key={id} id={id} returned={id in results} ret={results[id]} failed={failed.includes(id)} defaultOpen={ids.length <= 3} />
           ))}
           {many && list.length === 0 && <p className="py-4 text-center text-sm text-zinc-500 dark:text-zinc-400">None</p>}
           <ShowMore paged={paged} />
@@ -85,13 +96,15 @@ export function ResultActions({
   results,
   expected,
   onRetry,
+  alsoFailed = NONE,
 }: {
   job: { jid: string; fun: string; target?: string; targetType?: string }
   results: Record<string, unknown>
   expected: string[]
   onRetry?: (minions: string[]) => void
+  alsoFailed?: string[]
 }) {
-  const retry = useMemo(() => retryTargets(results, expected), [results, expected])
+  const retry = useMemo(() => retryTargets(results, expected, alsoFailed), [results, expected, alsoFailed])
   const name = `job-${job.jid}`
   return (
     <div className="flex flex-wrap items-center gap-1">
@@ -110,10 +123,9 @@ export function ResultActions({
   )
 }
 
-function MinionResult({ id, ret, returned, defaultOpen }: { id: string; ret: unknown; returned: boolean; defaultOpen: boolean }) {
+function MinionResult({ id, ret, returned, failed, defaultOpen }: { id: string; ret: unknown; returned: boolean; failed: boolean; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen)
   const sum = returned ? stateSummary(ret) : null
-  const failed = returned && isFailure(ret)
   return (
     <div className="overflow-hidden rounded-lg border border-zinc-200 dark:border-zinc-800">
       <button
@@ -148,6 +160,40 @@ function MinionResult({ id, ret, returned, defaultOpen }: { id: string; ret: unk
           {sum ? <StateList ret={ret} /> : <Raw ret={ret} />}
         </div>
       )}
+    </div>
+  )
+}
+
+const NONE: string[] = []
+
+/**
+ * Why some minions failed, when it's a known error, and the command that fixes it, opened in Run
+ * on just those minions for those who may run it.
+ */
+export function KnownErrorNote({ error, minions, reason }: { error: KnownError; minions: string[]; reason?: string }) {
+  const can = useCan()
+  const n = minions.length
+  return (
+    <div role="note" aria-label={error.title} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm dark:border-amber-800/60 dark:bg-amber-950/30">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="font-medium text-amber-900 dark:text-amber-200">
+            {error.title} on {n} {n === 1 ? 'minion' : 'minions'}
+            <span className="ml-2 font-mono text-xs font-normal text-amber-800/80 dark:text-amber-300/80">{minions.slice(0, 5).join(', ') + (n > 5 ? ` +${n - 5}` : '')}</span>
+          </p>
+          <p className="mt-0.5 text-amber-900/80 dark:text-amber-200/80">{error.detail}</p>
+        </div>
+        {error.repair && can('local', error.repair.fun) && (
+          <Link
+            to={repairUrl(error.repair, minions, reason)}
+            title={`Opens Run with ${error.repair.fun} ${error.repair.args} on ${n === 1 ? 'this minion' : `these ${n} minions`}`}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 ring-1 ring-zinc-300 ring-inset hover:bg-zinc-50 dark:bg-zinc-900 dark:text-zinc-100 dark:ring-zinc-700 dark:hover:bg-zinc-800"
+          >
+            <Wrench className="size-3.5" />
+            {error.repair.label} on {n}
+          </Link>
+        )}
+      </div>
     </div>
   )
 }

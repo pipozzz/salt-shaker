@@ -26,15 +26,18 @@ export function canonical(value: unknown): string {
  * same size). Null when grouping doesn't help: state runs, which have their own summaries, or
  * when every minion returned something different.
  */
-export function groupByOutput(results: Record<string, unknown>): OutputGroup[] | null {
+export function groupByOutput(results: Record<string, unknown>, alsoFailed: string[] = []): OutputGroup[] | null {
   const ids = Object.keys(results).sort()
   if (ids.length < 2 || ids.some((id) => stateSummary(results[id]))) return null
   const groups = new Map<string, OutputGroup>()
   for (const id of ids) {
     const key = canonical(results[id])
     const g = groups.get(key)
-    if (g) g.ids.push(id)
-    else groups.set(key, { key, ret: results[id], ids: [id], failed: isFailure(results[id]) })
+    const failed = isFailure(results[id]) || alsoFailed.includes(id)
+    if (g) {
+      g.ids.push(id)
+      g.failed ||= failed
+    } else groups.set(key, { key, ret: results[id], ids: [id], failed })
   }
   if (groups.size === ids.length) return null
   return [...groups.values()].sort((a, b) => b.ids.length - a.ids.length || Number(b.failed) - Number(a.failed) || a.ids[0].localeCompare(b.ids[0]))

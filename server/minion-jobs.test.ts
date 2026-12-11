@@ -46,6 +46,25 @@ describe.each(testDialects)('minionJobs (%s)', (dialect) => {
     ])
   })
 
+  it('says which known error a failed job returned', async () => {
+    const { db, schema } = await setup()
+    await db.insert(schema.job).values({ jid: '6', fun: 'pkg.upgrade', minions: '["web_01"]', startedAt: at(6) })
+    await db.insert(schema.jobReturn).values({
+      jid: '6',
+      minion: 'web_01',
+      ret: JSON.stringify("ERROR: Problem encountered upgrading packages.\n    stderr:\n        E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem."),
+      retcode: 1,
+      success: false,
+      returnedAt: at(6),
+    })
+    const rows = await minionJobs(db, schema, 'web_01')
+    expect(rows.map((r) => [r.jid, r.known])).toEqual([
+      ['6', 'dpkg-interrupted'],
+      ['3', null],
+      ['1', null],
+    ])
+  })
+
   it('pages by start time', async () => {
     const { db, schema } = await setup()
     expect((await minionJobs(db, schema, 'web_01', { limit: 1 })).map((r) => r.jid)).toEqual(['3'])

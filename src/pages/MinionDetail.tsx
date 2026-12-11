@@ -1,4 +1,4 @@
-import { ArrowLeft, Cpu, Database, HardDrive, History, Network, Package, Pencil, Play, Search, StickyNote, Terminal } from 'lucide-react'
+import { ArrowLeft, Cpu, Database, HardDrive, History, Network, Package, Pencil, Play, Search, StickyNote, Terminal, Wrench } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { demoOverview } from '../api/demo-overview'
@@ -10,6 +10,7 @@ import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Input, Spinner, Statu
 import { useAsync } from '../lib/hooks'
 import { useCan, useSalt, useSession } from '../lib/session'
 import { useMinionNotes } from '../lib/notes'
+import { KNOWN_ERRORS, repairUrl } from '../lib/known-errors'
 import { OsIcon } from './Minions'
 import { fmtMem, funTone, relTime } from '../lib/format'
 import { MinionPackagesList, MinionVulnerabilities } from './Vulnerabilities'
@@ -55,6 +56,13 @@ export function MinionDetailPage() {
     [mode, id],
   )
   const pending = updates.data?.packages ?? 0
+  // the last package or state run here failed on a known error that a command repairs, such as an interrupted dpkg
+  const lastRun = useAsync(
+    () => (mode === 'server' ? history.minionJobs(id, { limit: 20 }).then((r) => r.rows.find((j) => j.returnedAt && !j.dryRun && /^(pkg|state)\./.test(j.fun)) ?? null) : Promise.resolve(null)).catch(() => null),
+    [mode, id],
+  )
+  const broken = lastRun.data?.known ? KNOWN_ERRORS[lastRun.data.known] : null
+  const repair = broken?.repair && can('local', broken.repair.fun) ? broken.repair : null
 
   const run = (fun: string, args = '') => navigate(`/run?tgt=${encodeURIComponent(id)}&tgt_type=list&fun=${encodeURIComponent(fun)}&args=${encodeURIComponent(args)}`)
 
@@ -90,6 +98,15 @@ export function MinionDetailPage() {
               }
             >
               {pending ? `Upgrade ${pending} ${pending === 1 ? 'package' : 'packages'}` : 'Upgrade packages'}
+            </Button>
+          )}
+          {repair && lastRun.data && (
+            <Button
+              icon={<Wrench className="size-4" />}
+              onClick={() => navigate(repairUrl(repair, [id], `${repair.reason}, after ${lastRun.data!.fun} failed`))}
+              title={`${broken!.title} when ${lastRun.data.fun} ran ${relTime(new Date(lastRun.data.startedAt))}. Opens Run with ${repair.fun} ${repair.args} on this minion.`}
+            >
+              {repair.label}
             </Button>
           )}
           <Button icon={<Database className="size-4" />} onClick={() => navigate(`/query?${new URLSearchParams({ tgt: id, tgt_type: 'list' })}`)} title="Ask this minion a question in SQL with osquery">
@@ -245,6 +262,11 @@ function MinionJobs({ id }: { id: string }) {
                   </td>
                   <td className="px-3 py-2.5">
                     <Badge tone={o.tone}>{o.label}</Badge>
+                    {j.known && (
+                      <Badge tone="amber" className="ml-1" title={KNOWN_ERRORS[j.known].detail}>
+                        {KNOWN_ERRORS[j.known].title}
+                      </Badge>
+                    )}
                   </td>
                   <td className="px-3 py-2.5 pr-4 whitespace-nowrap text-zinc-600 dark:text-zinc-400" title={at.toLocaleString()}>
                     {relTime(at)}

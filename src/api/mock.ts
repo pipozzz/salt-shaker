@@ -5,6 +5,7 @@ import { demoOsquery } from './demo-osquery'
 import { recordDemoAudit, saltArgs } from './demo-audit'
 import { isAudited } from '../lib/readonly'
 import { buildTree } from '../lib/filetree'
+import { knownError, type KnownErrorId } from '../lib/known-errors'
 import { SaltError, type Grains, type JobSummary, type KeyList, type KeyStatus, type Lowstate, type SaltEvent, type Session, type Transport } from './types'
 
 /**
@@ -129,7 +130,24 @@ for (const [id, m] of Object.entries(minions)) {
   upgrades[id] = u
 }
 
+// worker-01 restarted in the middle of an upgrade: apt refuses until dpkg --configure -a runs
+const dpkgInterrupted = new Set(['worker-01'])
+const DPKG_INTERRUPTED = `ERROR: Problem encountered upgrading packages. Additional info follows:
+
+changes:
+    ----------
+result:
+    ----------
+    pid:
+        43441
+    retcode:
+        100
+    stderr:
+        E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.
+    stdout:`
+
 function applyUpgrades(id: string, only?: string[]) {
+  if (dpkgInterrupted.has(id)) return DPKG_INTERRUPTED
   const done: Record<string, { old: string; new: string }> = {}
   for (const [name, [old, nw]] of Object.entries(upgrades[id] ?? {})) {
     if (only && !only.includes(name)) continue
@@ -335,6 +353,10 @@ function execute(id: string, fun: string, arg: unknown[], kwarg: Record<string, 
       if (cmd.startsWith('df')) return `Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda1        78G   ${rand(9, 60)}G   ${rand(10, 60)}G  ${rand(12, 80)}% /\ntmpfs           2.0G     0  2.0G   0% /dev/shm`
       if (cmd.startsWith('uname')) return `Linux ${id} ${g.kernelrelease} x86_64 GNU/Linux`
       if (cmd.startsWith('whoami')) return 'root'
+      if (/^dpkg\b.*--configure -a/.test(cmd)) {
+        if (!dpkgInterrupted.delete(id)) return ''
+        return 'Setting up libssl3t64:amd64 (3.0.13-0ubuntu3.5) ...\nSetting up tzdata (2026f-0ubuntu0.24.04) ...'
+      }
       if (cmd.startsWith('free')) return `               total        used        free\nMem:      ${g.mem_total}000   ${rand(900, 3000)}000   ${rand(500, 3000)}000`
       return `[demo] ${cmd}: executed on ${id}`
     }
@@ -481,7 +503,7 @@ const jidTime = (jid: string) => new Date(+jid.slice(0, 4), +jid.slice(4, 6) - 1
 /** Whether a minion's return counts as failed: a missing function, or a state that failed. */
 function failedReturn(ret: unknown) {
   return (
-    (typeof ret === 'string' && ret.endsWith('is not available.')) ||
+    (typeof ret === 'string' && (ret.endsWith('is not available.') || ret.startsWith('ERROR:'))) ||
     (Array.isArray(ret) && ret.some((x) => typeof x === 'string' && x.startsWith('No matching sls'))) ||
     (!!ret && typeof ret === 'object' && Object.values(ret).some((v) => v && typeof v === 'object' && (v as { result?: unknown }).result === false))
   )
@@ -532,7 +554,13 @@ export function demoJobProgress(jid: string) {
   const j = jobs.find((x) => x.jid === jid)
   const now = Date.now()
   const done = Object.entries(j?.results ?? {}).filter(([, r]) => r.at <= now)
-  return { returned: done.map(([m]) => m), failed: done.filter(([, r]) => failedReturn(r.ret)).map(([m]) => m), minions: j?.minions ?? [] }
+  const failed = done.filter(([, r]) => failedReturn(r.ret))
+  const known: Record<string, KnownErrorId> = {}
+  for (const [m, r] of failed) {
+    const e = knownError(r.ret)
+    if (e) known[m] = e.id
+  }
+  return { returned: done.map(([m]) => m), failed: failed.map(([m]) => m), known, minions: j?.minions ?? [] }
 }
 
 /** Which minions a target matches in the demo, like cache.grains on a real master. */

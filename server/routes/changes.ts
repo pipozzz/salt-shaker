@@ -8,6 +8,7 @@ import { checkScope, loadScope, type Expand } from '../scope'
 import type { AuditRow, Env, SessionUser } from '../types'
 import { pick, visibleChange, type Visible } from '../visible'
 import { TARGET_TYPES } from './automation'
+import { knownError, type KnownErrorId } from '../../src/lib/known-errors'
 
 interface Deps {
   db: Db
@@ -72,8 +73,22 @@ export function changeRoutes({ db, schema, runner, notifier, audit, expand, appr
     for (const b of v.batches) for (const m of b.minions) outcome[m] = 'running'
     for (const x of p.returns) outcome[x.minion] = (x.retcode ?? 0) !== 0 || x.success === false ? 'failed' : 'ok'
     for (const m of p.failed) outcome[m] = 'failed'
+    // why minions failed, when it's a known error such as an interrupted dpkg
+    const known: Record<string, KnownErrorId> = {}
+    const failedRets = p.returns.filter((x) => outcome[x.minion] === 'failed')
+    if (failedRets.length) {
+      const r = schema.jobReturn
+      const rows = await db
+        .select({ minion: r.minion, ret: r.ret })
+        .from(r)
+        .where(and(inArray(r.jid, [...new Set(failedRets.map((x) => x.jid))]), inArray(r.minion, failedRets.map((x) => x.minion))))
+      for (const row of rows) {
+        const e = row.ret ? knownError(row.ret) : null
+        if (e) known[row.minion] = e.id
+      }
+    }
     const visible = await seen(c)
-    return c.json({ change: visibleChange(visible, v), outcome: pick(visible, outcome) })
+    return c.json({ change: visibleChange(visible, v), outcome: pick(visible, outcome), known: pick(visible, known) })
   })
 
   r.post('/changes', async (c) => {

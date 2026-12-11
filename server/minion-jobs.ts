@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNotNull, lt, or, sql } from 'drizzle-orm'
 import type { Db, Schema } from './db'
 import { complianceStatus } from './summaries'
+import { knownError, type KnownErrorId } from '../src/lib/known-errors'
 
 /** LIKE pattern for a JSON-encoded minion id inside the job's minion list, with wildcards escaped. */
 const minionNeedle = (id: string) => `%${JSON.stringify(id).replace(/[\\%_]/g, (c) => `\\${c}`)}%`
@@ -12,7 +13,7 @@ const minionNeedle = (id: string) => `%${JSON.stringify(id).replace(/[\\%_]/g, (
 export async function minionJobs(db: Db, schema: Schema, id: string, opts: { before?: number | null; limit?: number } = {}) {
   const t = schema.job
   const r = schema.jobReturn
-  return db
+  const rows = await db
     .select({
       jid: t.jid,
       fun: t.fun,
@@ -38,6 +39,20 @@ export async function minionJobs(db: Db, schema: Schema, id: string, opts: { bef
     )
     .orderBy(desc(t.startedAt))
     .limit(opts.limit ?? 50)
+  // why it failed, when it's a known error such as an interrupted dpkg
+  const failed = rows.filter((x) => x.returnedAt && ((x.retcode ?? 0) !== 0 || x.success === false)).map((x) => x.jid)
+  const known = new Map<string, KnownErrorId>()
+  if (failed.length) {
+    const rets = await db
+      .select({ jid: r.jid, ret: r.ret })
+      .from(r)
+      .where(and(eq(r.minion, id), inArray(r.jid, failed)))
+    for (const x of rets) {
+      const e = x.ret ? knownError(x.ret) : null
+      if (e) known.set(x.jid, e.id)
+    }
+  }
+  return rows.map((x) => ({ ...x, known: known.get(x.jid) ?? null }))
 }
 
 export interface MinionCompliance {

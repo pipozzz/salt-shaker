@@ -14,6 +14,10 @@ describe('retryTargets', () => {
     expect(retryTargets(results, ['web-01', 'web-02', 'db-01', 'cache-01', 'mon-01'])).toEqual(['db-01', 'web-02', 'mon-01'])
   })
 
+  it('counts minions whose retcode failed, whatever they returned', () => {
+    expect(retryTargets({ a: 'output', b: 'output' }, ['a', 'b'], ['b'])).toEqual(['b'])
+  })
+
   it('is empty when everything returned fine', () => {
     expect(retryTargets({ a: true }, ['a'])).toEqual([])
   })

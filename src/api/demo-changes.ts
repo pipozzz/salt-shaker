@@ -1,6 +1,7 @@
 import { recordDemoAudit } from './demo-audit'
 import { demoJob, demoJobProgress, demoMatch } from './mock'
 import type { Change, ChangeInput, MinionOutcome, changes } from './server'
+import type { KnownErrorId } from '../lib/known-errors'
 
 /*
  * Changes in the demo: approvals by policy (the demo asks for them, like APPROVAL_REQUIRED=risky),
@@ -112,14 +113,16 @@ function batchSize(s: string | null, total: number) {
   return Math.max(1, Math.min(total, pct ? Math.ceil((total * Number(pct[1])) / 100) : Math.floor(Number(v)) || total))
 }
 
-function outcome(c: Change): Record<string, MinionOutcome> {
+function outcome(c: Change) {
   const o: Record<string, MinionOutcome> = {}
+  const known: Record<string, KnownErrorId> = {}
   for (const m of c.minions ?? []) o[m] = 'waiting'
   for (const b of c.batches) {
-    const p = b.jid ? demoJobProgress(b.jid) : { returned: [] as string[], failed: [] as string[] }
+    const p = b.jid ? demoJobProgress(b.jid) : { returned: [] as string[], failed: [] as string[], known: {} as Record<string, KnownErrorId> }
     for (const m of b.minions) o[m] = p.failed.includes(m) ? 'failed' : p.returned.includes(m) ? 'ok' : 'running'
+    Object.assign(known, p.known)
   }
-  return o
+  return { outcome: o, known }
 }
 
 const audit = (fun: string, c: Change, args?: object) => recordDemoAudit({ username: 'demo', client: 'console', fun, target: `#${c.id} ${c.fun} → ${c.target}`, args: args ? JSON.stringify(args) : null, outcome: 'ok' })
@@ -132,7 +135,7 @@ export const demoChanges: typeof changes = {
   },
   get: (id: number) => {
     const c = find(id)
-    return c ? delay({ change: { ...c, batches: [...c.batches] }, outcome: outcome(c) }) : fail('Not found')
+    return c ? delay({ change: { ...c, batches: [...c.batches] }, ...outcome(c) }) : fail('Not found')
   },
   create: (i: ChangeInput) => {
     if (!i.reason.trim()) return fail('Say what the change is for')

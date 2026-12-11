@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { history } from '../api/server'
-import { SaltError } from '../api/types'
-import { jobReturns } from './job-detail'
+import { SaltError, type JobDetail } from '../api/types'
+import { jobFailures, jobReturns } from './job-detail'
 
 vi.mock('../api/server', () => ({ history: { job: vi.fn() }, parseStoredArgs: () => [] }))
 
@@ -40,5 +40,13 @@ describe('jobReturns', () => {
     job.mockRejectedValue(new SaltError('Not signed in', 401))
     await expect(jobReturns(salt, true, '1')).rejects.toMatchObject({ status: 401 })
     expect(salt.lookupJid).not.toHaveBeenCalled()
+  })
+})
+
+describe('jobFailures', () => {
+  it('lists minions with a failing retcode or success false', () => {
+    const job = { Result: { a: { return: 'x', retcode: 0 }, b: { return: 'x', retcode: 1 }, c: { return: 'x', success: false }, d: { return: 'x' } } } as unknown as JobDetail
+    expect(jobFailures(job)).toEqual(['b', 'c'])
+    expect(jobFailures(null)).toEqual([])
   })
 })

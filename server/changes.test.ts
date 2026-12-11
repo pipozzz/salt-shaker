@@ -123,6 +123,18 @@ describe.each(testDialects)('changes (%s)', (dialect) => {
     expect((await s.call('olga:operator', 'GET', `/changes/${id}`)).body.outcome).toEqual({ 'web-01': 'ok', 'web-02': 'failed', 'web-03': 'running', 'web-04': 'running', 'web-05': 'waiting' })
   })
 
+  it('says which known error a failed minion returned, to those who see it', async () => {
+    const s = await setup()
+    const id = ((await s.call('olga:operator', 'POST', '/changes', { reason: 'patch', target: 'web-*', targetType: 'glob', fun: 'pkg.upgrade', batchSize: '2', maxFailures: 5 })).body.change as { id: number }).id
+    await s.runner.tick()
+    await s.returns('20261111000000000001', ['web-01', 'web-02'], ['web-01', 'web-02'])
+    const interrupted = JSON.stringify("ERROR: Problem encountered upgrading packages.\n    stderr:\n        E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.")
+    await s.db.update(s.schema.jobReturn).set({ ret: interrupted }).where(eq(s.schema.jobReturn.jid, '20261111000000000001'))
+    expect((await s.call('olga:operator', 'GET', `/changes/${id}`)).body.known).toEqual({ 'web-01': 'dpkg-interrupted', 'web-02': 'dpkg-interrupted' })
+    // vera sees web-01 and web-03 only
+    expect((await s.call('vera:operator', 'GET', `/changes/${id}`)).body.known).toEqual({ 'web-01': 'dpkg-interrupted' })
+  })
+
   it('lists changes a page at a time, with every one waiting for approval on the first', async () => {
     const s = await setup('risky')
     const make = (who: string) => s.call(who, 'POST', '/changes', { reason: 'r', target: 'web-01', targetType: 'glob', fun: 'service.restart', arg: ['nginx'], batchSize: '1', maxFailures: 0 })

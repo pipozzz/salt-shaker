@@ -18,7 +18,7 @@ On [Run](/salt-shaker/guide/run/), tick **Roll out in batches**, then:
 
 The change's page shows its batches with links to their jobs, and every minion as *ok*, *failed*, *running* or *waiting*. **Stop** keeps it from starting more batches (the requester or an admin can); a batch that's running finishes.
 
-Once a change has ended, **Run again** opens Run with the same call, target, batch size, failures allowed and reason, to look over and start as a new change. After a rollout stopped or failed, **Retry on N** does the same on only the minions it didn't get through: those that failed and those it never reached. Both are shown to those who may run the function.
+Once a change has ended, **Run again** opens Run with the same call, target, batch size, failures allowed and reason, to look over and start as a new change. After a rollout stopped or failed, **Retry on N** does the same on only the minions it didn't get through: those that failed and those it never reached. Both are shown to those who may run the function. When minions failed on a [known error](/salt-shaker/guide/run/#run), such as an interrupted dpkg, the change says so with the command that repairs it.
 
 ## Approvals
 

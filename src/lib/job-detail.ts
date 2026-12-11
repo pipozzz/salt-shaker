@@ -51,5 +51,12 @@ export async function jobReturns(salt: { lookupJid: (jid: string) => Promise<Rec
   return salt.lookupJid(jid)
 }
 
+/** Minions whose return came with a failing retcode, or success false, whatever the return says. */
+export const jobFailures = (job: JobDetail | null | undefined) =>
+  Object.entries(job?.Result ?? {})
+    .filter(([, r]) => (r.retcode ?? 0) !== 0 || r.success === false)
+    .map(([id]) => id)
+    .sort()
+
 /** Each minion's return, keyed by minion. */
 export const jobResults = (job: JobDetail | null | undefined) => Object.fromEntries(Object.entries(job?.Result ?? {}).map(([id, r]) => [id, r.return]))

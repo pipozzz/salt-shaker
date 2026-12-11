@@ -1,12 +1,12 @@
 import { ArrowLeft, GitCompare, Loader2, RotateCcw, Square } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { formatArgs } from '../api/salt'
 import { ResultActions, ResultView } from '../components/ResultView'
 import { StopJobModal } from '../components/StopJob'
 import { Badge, Button, Card, CardHeader, ErrorBox, Spinner } from '../components/ui'
 import { useAsync } from '../lib/hooks'
-import { jobResults, loadJobDetail } from '../lib/job-detail'
+import { jobFailures, jobResults, loadJobDetail } from '../lib/job-detail'
 import { useCan, useSalt, useSession } from '../lib/session'
 import { funTone } from '../lib/format'
 import { CompareWithModal } from './JobCompare'
@@ -22,6 +22,8 @@ export function JobDetailPage() {
   const { data, error, loading, reload } = useAsync(() => loadJobDetail(salt, fromServer, jid), [salt, jid, fromServer])
 
   const results = jobResults(data)
+  // the retcode says so even when the return doesn't, e.g. a command that exits non-zero
+  const alsoFailed = useMemo(() => jobFailures(data), [data])
   const missing = (data?.Minions ?? []).filter((m) => !(m in results))
   const target = Array.isArray(data?.Target) ? data.Target.join(',') : data?.Target
   // of the minions that haven't returned, which are still working on it
@@ -100,6 +102,7 @@ export function JobDetailPage() {
                     results={results}
                     expected={data.Minions ?? []}
                     onRetry={canRerun ? (m) => rerun(m) : undefined}
+                    alsoFailed={alsoFailed}
                   />
                   <Button size="sm" variant="ghost" onClick={refresh} loading={loading}>
                     Refresh
@@ -111,7 +114,7 @@ export function JobDetailPage() {
               {Object.keys(results).length === 0 && missing.length === 0 ? (
                 <p className="p-4 text-sm text-zinc-500">No returns stored for this job.</p>
               ) : (
-                <ResultView results={results} onRunOn={canRerun ? (m) => rerun(m) : undefined} />
+                <ResultView results={results} alsoFailed={alsoFailed} onRunOn={canRerun ? (m) => rerun(m) : undefined} />
               )}
               {stillRunning.length > 0 && (
                 <div className="mt-3 flex flex-wrap items-center gap-3 px-1 text-sm">

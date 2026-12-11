@@ -48,6 +48,12 @@ describe('formatArgs', () => {
     const parsed = parseArgs(formatArgs(args).replace(`pkgs=["a","b"]`, `pkgs='["a","b"]'`))
     expect(parsed).toEqual({ arg: ['two words', 7], kwarg: { test: false, pkgs: ['a', 'b'] } })
   })
+
+  it('quotes a list or object with spaces in it, so it reads back as one value', () => {
+    const args = ['ls', { __kwarg__: true, env: { LANG: 'C', X: 'two words' }, pkgs: ['a', 'b'] }]
+    expect(formatArgs(args)).toBe(`ls env='{"LANG":"C","X":"two words"}' pkgs=["a","b"]`)
+    expect(parseArgs(formatArgs(args))).toEqual({ arg: ['ls'], kwarg: { env: { LANG: 'C', X: 'two words' }, pkgs: ['a', 'b'] } })
+  })
 })
 
 /** A transport that answers lowstates from a handler, for testing SaltApi without a master. */

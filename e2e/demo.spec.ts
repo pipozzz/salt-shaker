@@ -840,6 +840,40 @@ test('API tokens are shown once and can be revoked', async ({ page }) => {
   await expect(page.getByText('nightly report')).toHaveCount(0)
 })
 
+test('an interrupted dpkg is explained, with the command that repairs it', async ({ page }) => {
+  // worker-01 restarted in the middle of an upgrade in the demo
+  await openDemo(page, `/run?${new URLSearchParams({ tgt: 'worker-01', tgt_type: 'list', fun: 'pkg.upgrade' })}`)
+  await page.getByRole('button', { name: 'Run on 1' }).click()
+  await expect(page.getByText('1/1 returned')).toBeVisible()
+  const note = page.getByRole('note', { name: 'dpkg was interrupted' })
+  await expect(note).toContainText('dpkg was interrupted on 1 minion')
+  await expect(note).toContainText('worker-01')
+
+  // a rollout that fails on it says so too, and the repair names the change
+  await page.goto(`/run?${new URLSearchParams({ tgt: 'worker-01', tgt_type: 'list', fun: 'pkg.upgrade' })}`)
+  await page.getByLabel('Roll out in batches').check()
+  await page.getByLabel('Why').fill('Patch the worker')
+  await page.getByRole('button', { name: /^Start rollout on 1/ }).click()
+  await expect(page).toHaveURL(/\/changes\/\d+$/)
+  await expect(note).toContainText('dpkg was interrupted on 1 minion')
+  await note.getByRole('link', { name: 'Repair dpkg on 1' }).click()
+  await expect(page).toHaveURL(/\/run\?/)
+  await expect(page.getByRole('textbox', { name: /^Target/ })).toHaveValue('worker-01')
+  await expect(page.getByLabel('Function')).toHaveValue('cmd.run')
+  await expect(page.getByLabel('Arguments')).toHaveValue(`'dpkg --force-confold --configure -a' env='{"DEBIAN_FRONTEND":"noninteractive"}'`)
+  await page.getByRole('button', { name: 'Run on 1' }).click()
+  await expect(page.getByText('1/1 returned')).toBeVisible()
+  await expect(note).toHaveCount(0)
+
+  // then the upgrade goes through (in the page: a reload would start the demo over)
+  await page.getByLabel('Function').fill('pkg.upgrade')
+  await page.getByLabel('Arguments').fill('')
+  await page.getByRole('button', { name: 'Run on 1' }).click()
+  await expect(page.getByText('1/1 returned')).toBeVisible()
+  await expect(page.getByText('libssl3t64').first()).toBeVisible()
+  await expect(note).toHaveCount(0)
+})
+
 test('run previews the target and shows results', async ({ page }) => {
   await openDemo(page, '/run?tgt=web-*&fun=test.ping')
   await expect(page.getByText('2 minions:')).toBeVisible()

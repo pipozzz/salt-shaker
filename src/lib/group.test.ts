@@ -23,6 +23,14 @@ describe('groupByOutput', () => {
     ])
   })
 
+  it('marks a group failed when one of its minions failed by its retcode', () => {
+    const groups = groupByOutput({ a: 'same', b: 'same', c: 'other', d: 'other' }, ['b'])
+    expect(groups?.map((g) => [g.ids, g.failed])).toEqual([
+      [['a', 'b'], true],
+      [['c', 'd'], false],
+    ])
+  })
+
   it("doesn't group state runs, single minions or all-different outputs", () => {
     const state = { 'pkg_|-curl_|-curl_|-installed': { result: true, changes: {}, comment: '', name: 'curl', __id__: 'curl', duration: 1 } }
     expect(groupByOutput({ a: state, b: state })).toBeNull()

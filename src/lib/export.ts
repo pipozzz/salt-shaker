@@ -3,8 +3,8 @@ import type { Grains } from '../api/types'
 import { isFailure, stateSummary } from './states'
 
 /** Minions to run again after a job: those whose return failed, then those that never returned. */
-export function retryTargets(results: Record<string, unknown>, expected: string[]) {
-  const failed = Object.keys(results).filter((id) => isFailure(results[id])).sort()
+export function retryTargets(results: Record<string, unknown>, expected: string[], alsoFailed: string[] = []) {
+  const failed = Object.keys(results).filter((id) => isFailure(results[id]) || alsoFailed.includes(id)).sort()
   const missing = expected.filter((id) => !(id in results)).sort()
   return [...new Set([...failed, ...missing])]
 }

@@ -11,6 +11,8 @@ export const EVENTS = {
   patches: 'A scheduled patch scan found upgrades',
   vulns: 'A scheduled vulnerability scan found critical or high vulnerabilities with a fix',
   osquery: "A scheduled osquery query's results changed since its last run",
+  integrity: 'A scheduled integrity check found signs of a break-in: something new or suspicious on a minion',
+  falco: 'Falco saw something suspicious happen on a minion (at FALCO_NOTIFY_PRIORITY or above)',
   acceptance: 'An accepted vulnerability risk ends within 3 days, or has ended',
   deadline: 'A vulnerability is due for a fix within 3 days, or past its fix deadline',
   approval: 'A change is waiting for an admin to approve it',

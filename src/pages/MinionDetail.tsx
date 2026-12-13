@@ -1,4 +1,4 @@
-import { ArrowLeft, Cpu, Database, HardDrive, History, Network, Package, Pencil, Play, Search, StickyNote, Terminal, Wrench } from 'lucide-react'
+import { ArrowLeft, Cpu, ShieldAlert, Database, HardDrive, History, Network, Package, Pencil, Play, Search, StickyNote, Terminal, Wrench } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { demoOverview } from '../api/demo-overview'
@@ -11,6 +11,8 @@ import { useAsync } from '../lib/hooks'
 import { useCan, useSalt, useSession } from '../lib/session'
 import { useMinionNotes } from '../lib/notes'
 import { KNOWN_ERRORS, repairUrl } from '../lib/known-errors'
+import { integrityCheck } from '../lib/integrity'
+import { useIntegrityApi } from '../lib/integrityapi'
 import { OsIcon } from './Minions'
 import { fmtMem, funTone, relTime } from '../lib/format'
 import { MinionPackagesList, MinionVulnerabilities } from './Vulnerabilities'
@@ -119,6 +121,7 @@ export function MinionDetailPage() {
       </div>
 
       <NoteCard id={id} />
+      {mode !== 'live' && <IntegrityNote id={id} />}
 
       {grains.error && <ErrorBox error={grains.error} onRetry={grains.reload} />}
       {grains.loading && !grains.data && <Spinner />}
@@ -378,6 +381,37 @@ function NoteCard({ id }: { id: string }) {
           Edit note
         </Button>
       )}
+    </div>
+  )
+}
+
+/** Says when the integrity check found something new here, or Falco raised alerts in the last day. */
+function IntegrityNote({ id }: { id: string }) {
+  const api = useIntegrityApi()
+  const o = useAsync(() => api.overview(id).catch(() => null), [api, id])
+  const findings = o.data?.findings ?? []
+  const falco = o.data?.falco
+  if (!findings.length && !falco?.day) return null
+  const high = findings.some((f) => integrityCheck(f.check)?.severity === 'high') || !!falco?.urgent
+  const parts = [
+    findings.length ? `${findings.length} ${findings.length === 1 ? 'sign' : 'signs'} of a break-in: ${[...new Set(findings.map((f) => integrityCheck(f.check)?.title ?? f.check))].slice(0, 3).join(', ').toLowerCase()}` : null,
+    falco?.day ? `${falco.day} Falco ${falco.day === 1 ? 'alert' : 'alerts'} in the last day${falco.urgent ? `, ${falco.urgent} critical or worse` : ''}` : null,
+  ].filter(Boolean)
+  return (
+    <div
+      role="note"
+      aria-label="Integrity"
+      className={
+        high
+          ? 'mb-6 flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
+          : 'mb-6 flex flex-wrap items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300'
+      }
+    >
+      <ShieldAlert className="size-4 shrink-0" />
+      <p className="min-w-64 flex-1">{parts.join(' · ')}</p>
+      <Link to={`/integrity?minion=${encodeURIComponent(id)}${findings.length ? '' : '&tab=falco'}`} className="font-medium underline underline-offset-2">
+        Look into it
+      </Link>
     </div>
   )
 }

@@ -542,3 +542,66 @@ export const pushSubscription = pgTable('push_subscription', {
   lastSentAt: timestamp('last_sent_at', { withTimezone: true }),
   lastError: text('last_error'),
 })
+
+/**
+ * What the integrity check found on each minion (see src/lib/integrity.ts): its baseline (state
+ * baseline, from its first check), what came later or is suspicious anyway (new), and what an
+ * admin said is fine (accepted). A new item stays, as evidence, after it's gone (gone_at).
+ */
+export const integrityItem = pgTable(
+  'integrity_item',
+  {
+    id: serial('id').primaryKey(),
+    minion: text('minion').notNull(),
+    check: text('check_id').notNull(),
+    item: text('item').notNull(),
+    detail: text('detail').notNull(),
+    state: text('state').notNull(),
+    firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
+    lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+    goneAt: timestamp('gone_at', { withTimezone: true }),
+    jid: text('jid'),
+    acceptedBy: text('accepted_by'),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+  },
+  (t) => [uniqueIndex('integrity_item_key').on(t.minion, t.check, t.item), index('integrity_item_state').on(t.state)],
+)
+
+/** Each minion's last integrity check, and when its baseline was taken (null: not yet). */
+export const integrityMinion = pgTable('integrity_minion', {
+  minion: text('minion').primaryKey(),
+  checkedAt: timestamp('checked_at', { withTimezone: true }).notNull(),
+  jid: text('jid'),
+  error: text('error'),
+  baselineAt: timestamp('baseline_at', { withTimezone: true }),
+})
+
+/** An alert Falco posted (see server/falco.ts). */
+export const falcoEvent = pgTable(
+  'falco_event',
+  {
+    id: serial('id').primaryKey(),
+    at: timestamp('at', { withTimezone: true }).notNull(),
+    receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+    // the minion whose hostname Falco sent, or the hostname itself when no minion has it
+    minion: text('minion').notNull(),
+    hostname: text('hostname').notNull(),
+    rule: text('rule').notNull(),
+    priority: text('priority').notNull(),
+    output: text('output').notNull(),
+    // JSON: Falco's output_fields and tags
+    fields: text('fields'),
+    tags: text('tags'),
+    source: text('source'),
+    // whether this one went out as a notification (the others of its rule and minion are held back a while)
+    notified: boolean('notified').notNull().default(false),
+  },
+  (t) => [index('falco_event_at').on(t.at), index('falco_event_minion').on(t.minion)],
+)
+
+/** Secrets the server makes for what calls in: "falco", the token in the URL Falco posts to. */
+export const ingestToken = pgTable('ingest_token', {
+  name: text('name').primaryKey(),
+  token: text('token').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+})

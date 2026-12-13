@@ -21,6 +21,8 @@ const EVENT_SHORT: Record<NotifyEvent, string> = {
   patches: 'Patches',
   vulns: 'Vulnerabilities',
   osquery: 'Query changes',
+  integrity: 'Integrity check',
+  falco: 'Falco alerts',
   acceptance: 'Risk acceptances',
   deadline: 'Fix deadlines',
   approval: 'Approvals',

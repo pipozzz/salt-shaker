@@ -544,3 +544,66 @@ export const pushSubscription = sqliteTable('push_subscription', {
   lastSentAt: integer('last_sent_at', { mode: 'timestamp_ms' }),
   lastError: text('last_error'),
 })
+
+/**
+ * What the integrity check found on each minion (see src/lib/integrity.ts): its baseline (state
+ * baseline, from its first check), what came later or is suspicious anyway (new), and what an
+ * admin said is fine (accepted). A new item stays, as evidence, after it's gone (gone_at).
+ */
+export const integrityItem = sqliteTable(
+  'integrity_item',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    minion: text('minion').notNull(),
+    check: text('check_id').notNull(),
+    item: text('item').notNull(),
+    detail: text('detail').notNull(),
+    state: text('state').notNull(),
+    firstSeen: integer('first_seen', { mode: 'timestamp_ms' }).notNull(),
+    lastSeen: integer('last_seen', { mode: 'timestamp_ms' }).notNull(),
+    goneAt: integer('gone_at', { mode: 'timestamp_ms' }),
+    jid: text('jid'),
+    acceptedBy: text('accepted_by'),
+    acceptedAt: integer('accepted_at', { mode: 'timestamp_ms' }),
+  },
+  (t) => [uniqueIndex('integrity_item_key').on(t.minion, t.check, t.item), index('integrity_item_state').on(t.state)],
+)
+
+/** Each minion's last integrity check, and when its baseline was taken (null: not yet). */
+export const integrityMinion = sqliteTable('integrity_minion', {
+  minion: text('minion').primaryKey(),
+  checkedAt: integer('checked_at', { mode: 'timestamp_ms' }).notNull(),
+  jid: text('jid'),
+  error: text('error'),
+  baselineAt: integer('baseline_at', { mode: 'timestamp_ms' }),
+})
+
+/** An alert Falco posted (see server/falco.ts). */
+export const falcoEvent = sqliteTable(
+  'falco_event',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    at: integer('at', { mode: 'timestamp_ms' }).notNull(),
+    receivedAt: integer('received_at', { mode: 'timestamp_ms' }).notNull(),
+    // the minion whose hostname Falco sent, or the hostname itself when no minion has it
+    minion: text('minion').notNull(),
+    hostname: text('hostname').notNull(),
+    rule: text('rule').notNull(),
+    priority: text('priority').notNull(),
+    output: text('output').notNull(),
+    // JSON: Falco's output_fields and tags
+    fields: text('fields'),
+    tags: text('tags'),
+    source: text('source'),
+    // whether this one went out as a notification (the others of its rule and minion are held back a while)
+    notified: integer('notified', { mode: 'boolean' }).notNull().default(false),
+  },
+  (t) => [index('falco_event_at').on(t.at), index('falco_event_minion').on(t.minion)],
+)
+
+/** Secrets the server makes for what calls in: "falco", the token in the URL Falco posts to. */
+export const ingestToken = sqliteTable('ingest_token', {
+  name: text('name').primaryKey(),
+  token: text('token').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+})

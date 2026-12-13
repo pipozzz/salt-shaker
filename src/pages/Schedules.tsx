@@ -22,8 +22,8 @@ const PRESETS: Array<[string, string]> = [
 ]
 const presetLabel = (cron: string) => PRESETS.find(([c]) => c === cron)?.[1]
 
-const KIND_TONE: Record<ScheduleKind, Tone> = { compliance: 'accent', patches: 'blue', vulns: 'red', osquery: 'amber', function: 'zinc', runbook: 'green' }
-const KIND_LABEL: Record<ScheduleKind, string> = { compliance: 'Compliance', patches: 'Patch scan', vulns: 'Vulnerability scan', osquery: 'osquery', function: 'Function', runbook: 'Runbook' }
+const KIND_TONE: Record<ScheduleKind, Tone> = { compliance: 'accent', patches: 'blue', vulns: 'red', osquery: 'amber', integrity: 'red', function: 'zinc', runbook: 'green' }
+const KIND_LABEL: Record<ScheduleKind, string> = { compliance: 'Compliance', patches: 'Patch scan', vulns: 'Vulnerability scan', osquery: 'osquery', integrity: 'Integrity check', function: 'Function', runbook: 'Runbook' }
 
 /** "in 3h", "in 12m": relTime() only speaks about the past. */
 function untilTime(d: Date) {
@@ -97,6 +97,23 @@ function Summary({ s }: { s: Schedule }) {
         {d.failed > 0 && <Badge tone="red">{d.failed} failed</Badge>}
         {d.missing > 0 && <Badge>{d.missing} without osquery</Badge>}
         {(d.tooLarge ?? 0) > 0 && <Badge tone="amber">{d.tooLarge} too large to compare</Badge>}
+      </Link>
+    )
+  }
+  if (s.kind === 'integrity' && 'found' in sum) {
+    const d = sum as { checked: number; baselined: number; found: number; high: number; findingMinions: number; missing: number; failed: number }
+    return (
+      <Link to="/integrity" className="flex flex-wrap gap-1">
+        {d.found ? (
+          <Badge tone={d.high ? 'red' : 'amber'}>
+            {d.found} new on {d.findingMinions} {d.findingMinions === 1 ? 'minion' : 'minions'}
+          </Badge>
+        ) : (
+          <Badge tone="green">nothing new · {d.checked} checked</Badge>
+        )}
+        {d.baselined > 0 && <Badge>baseline on {d.baselined}</Badge>}
+        {d.failed > 0 && <Badge tone="red">{d.failed} failed</Badge>}
+        {d.missing > 0 && <Badge>{d.missing} without osquery</Badge>}
       </Link>
     )
   }

@@ -24,6 +24,8 @@ export interface OverviewInput {
   runs?: RunbookRun[] | null
   /** who's looking, to tell them which paused runs are theirs to go on with */
   me?: string | null
+  /** the integrity check's new findings (by minion and severity) and Falco's alerts of the last day */
+  integrity?: { findings: Array<{ minion: string; high: boolean }>; falco: { urgent: number; day: number; minions: number } } | null
 }
 
 export type AttentionLevel = 'critical' | 'warning' | 'info'
@@ -124,6 +126,23 @@ export function overview(i: OverviewInput): Overview {
     if (lastScan && i.now - Date.parse(lastScan) > 7 * DAY) add({ id: 'vulns-stale', level: 'info', title: 'No vulnerability scan in a week', detail: 'New advisories only show up after a scan.', to: '/vulnerabilities', action: 'Scan' })
     const ending = i.vulns.accepted.filter((a) => a.expiresAt && Date.parse(a.expiresAt) - i.now < 7 * DAY && Date.parse(a.expiresAt) > i.now)
     if (ending.length) add({ id: 'acceptances', level: 'info', title: `${plural(ending.length, 'accepted risk')} ending within a week`, detail: names(ending.map((a) => a.id), 3), to: '/vulnerabilities?view=accepted', action: 'Review' })
+  }
+
+  // signs of a break-in
+  if (i.integrity) {
+    const { findings, falco } = i.integrity
+    if (findings.length) {
+      const where = [...new Set(findings.map((f) => f.minion))].sort()
+      add({
+        id: 'integrity',
+        level: findings.some((f) => f.high) ? 'critical' : 'warning',
+        title: `${plural(findings.length, 'sign')} of a break-in on ${plural(where.length, 'minion')}`,
+        detail: names(where),
+        to: '/integrity',
+        action: 'Look into it',
+      })
+    }
+    if (falco.urgent) add({ id: 'falco', level: 'critical', title: `${plural(falco.urgent, 'critical Falco alert')} in the last day`, detail: `${plural(falco.day, 'alert')} in all, on ${plural(falco.minions, 'minion')}`, to: '/integrity?tab=falco', action: 'See them' })
   }
 
   // patches: each minion's latest scan

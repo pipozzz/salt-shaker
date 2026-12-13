@@ -1,4 +1,5 @@
 import { CHECKS, isHardeningSql } from '../lib/hardening'
+import { isIntegritySql } from '../lib/integrity'
 import { OSQUERY_INSTALL_MARKER } from '../lib/osquery'
 
 /*
@@ -65,6 +66,7 @@ export function demoOsquery(id: string, os: string, release: string, cmd: string
   if (!installed.has(id)) return `ERROR: Unable to run command '['osqueryi', '--json']', reason: [Errno 2] No such file or directory: 'osqueryi'`
   if (isHardeningSql(stdin)) return JSON.stringify(hardening(id), null, 2)
   const t = tables(id, os, release)
+  if (isIntegritySql(stdin)) return JSON.stringify(integrity(id, t), null, 2)
   // the most specific table the query mentions decides the rows; anything else isn't in the demo
   const from = PRIORITY.find((name) => new RegExp(`\\b${name}\\b`, 'i').test(stdin))
   if (!from) return `Error: no such table: ${/\bfrom\s+([a-z_]+)/i.exec(stdin)?.[1] ?? '?'} (the demo answers the library queries)`
@@ -72,6 +74,20 @@ export function demoOsquery(id: string, os: string, release: string, cmd: string
   const limit = /\blimit\s+(\d+)/i.exec(stdin)
   if (limit) rows = rows.slice(0, Number(limit[1]))
   return JSON.stringify(rows, null, 2)
+}
+
+/** The integrity check's rows, from the same made-up tables: web-02's extra account and db-01's planted shell show. */
+function integrity(id: string, t: Record<string, Row[]>) {
+  const row = (check_id: string, item: string, detail: string) => ({ check_id, item, detail })
+  return [
+    ...t.users.filter((u) => u.shell.endsWith('bash')).map((u) => row('accounts', u.username, `uid ${u.uid}, ${u.shell}`)),
+    ...t.authorized_keys.map((k) => row('ssh-keys', `${k.username} ${k.algorithm} …${k.key_end.slice(-16)}`, k.key_file)),
+    ...t.listening_ports.map((p) => row('ports', `tcp/${p.port} ${p.name}`, `${p.address} ${p.path}`)),
+    ...t.suid_bin.filter((b) => b.path.startsWith('/tmp/')).map((b) => row('suid-tmp', b.path, `owned by ${b.username}`)),
+    ...t.crontab.map((c) => row('cron', `${c.path}: ${c.command}`, [c.minute, c.hour, c.day_of_month, c.month, c.day_of_week].join(' '))),
+    ...['cron.service', 'ssh.service', 'salt-minion.service', 'systemd-journald.service'].map((u) => row('services', u, `/usr/lib/systemd/system/${u}`)),
+    ...(id === 'web-01' ? [row('logins', 'pam from 10.0.9.4', 'last 2026-11-10 07:42:10 UTC')] : []),
+  ]
 }
 
 /** Which hardening checks each demo minion fails: a few gaps, and a planted setuid shell on db-01. */

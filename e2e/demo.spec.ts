@@ -300,6 +300,58 @@ test('fix deadlines show what is overdue and what is due soon, on Vulnerabilitie
   await expect(page.getByRole('row', { name: /web-01/ })).toBeHidden()
 })
 
+test('signs of a break-in are listed by minion, accepted, and Falco is set up and its alerts filtered', async ({ page }) => {
+  await openDemo(page, '/')
+  // the overview leads there
+  await expect(page.getByText('7 signs of a break-in on 2 minions')).toBeVisible()
+  await expect(page.getByText('1 critical Falco alert in the last day')).toBeVisible()
+  await page.getByRole('link', { name: 'Look into it' }).click()
+  await expect(page).toHaveURL(/\/integrity$/)
+  await expect(page.getByRole('heading', { name: 'Integrity' })).toBeVisible()
+
+  const db = page.getByRole('list', { name: 'Findings on db-01' })
+  await expect(db.getByRole('listitem')).toHaveCount(4)
+  await expect(db.getByRole('listitem').filter({ hasText: 'A setuid program in a temporary directory' })).toContainText('/tmp/.cache/bash')
+  // a finding that's gone stays, marked
+  await expect(db.getByRole('listitem').filter({ hasText: 'A program runs from a temporary directory' })).toContainText(/gone/)
+
+  // accepting one, then the rest of the minion's
+  const web = page.getByRole('list', { name: 'Findings on web-02' })
+  await page.getByRole('button', { name: 'Accept New listening port on web-02' }).click()
+  await expect(web.getByRole('listitem')).toHaveCount(2)
+  await page.getByRole('button', { name: 'Accept all' }).nth(1).click()
+  await expect(web).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Findings (4)' })).toBeVisible()
+
+  // each minion's baseline, and where the check can't run
+  await page.getByRole('button', { name: 'Minions', exact: true }).click()
+  await expect(page.getByRole('row', { name: /^worker-01/ })).toContainText('osquery is not installed')
+  await expect(page.getByRole('row', { name: /^web-02/ })).toContainText('12 items')
+  await page.getByRole('row', { name: /^web-01/ }).getByRole('button', { name: 'Show items' }).click()
+  await expect(page.getByRole('list', { name: 'Items on web-01' })).toContainText('deploy ssh-ed25519')
+  await page.keyboard.press('Escape')
+
+  // Falco: the alerts, filtered, and installing it
+  await page.getByRole('button', { name: 'Falco', exact: true }).click()
+  const alerts = page.getByRole('list', { name: 'Falco alerts' })
+  await expect(alerts.getByRole('listitem')).toHaveCount(7)
+  await page.getByRole('combobox', { name: 'Priority' }).selectOption('critical')
+  await expect(alerts.getByRole('listitem')).toHaveCount(1)
+  await expect(alerts).toContainText('Outbound Connection to C2 Servers')
+  await page.getByRole('button', { name: 'Install on minions' }).click()
+  await page.getByLabel('Target').fill('web-*')
+  await page.getByRole('button', { name: 'Install Falco' }).click()
+  const install = page.getByRole('list', { name: 'Falco install' })
+  await expect(install.getByRole('listitem')).toHaveCount(2)
+  await expect(install).toContainText('Falco version: 0.45.2')
+  await expect(page.getByText(/Falco posts to .*\/api\/ingest\/falco\/fal_/)).toBeVisible()
+
+  // the minion's page says so too
+  await openDemo(page, '/minions/db-01')
+  await expect(page.getByRole('note', { name: 'Integrity' })).toContainText('4 signs of a break-in')
+  await expect(page.getByRole('note', { name: 'Integrity' })).toContainText('1 critical or worse')
+})
+
 test('the vulnerability trend shows each day on hover', async ({ page }) => {
   await openDemo(page, '/vulnerabilities')
   const chart = page.getByRole('img', { name: /^Vulnerabilities over \d+ days/ })

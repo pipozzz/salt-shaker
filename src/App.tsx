@@ -41,6 +41,7 @@ const UsersPage = lazy(() => import('./pages/Users').then((m) => ({ default: m.U
 const NotificationsPage = lazy(() => import('./pages/Notifications').then((m) => ({ default: m.NotificationsPage })))
 const SystemPage = lazy(() => import('./pages/System').then((m) => ({ default: m.SystemPage })))
 const SchedulesPage = lazy(() => import('./pages/Schedules').then((m) => ({ default: m.SchedulesPage })))
+const IntegrityPage = lazy(() => import('./pages/Integrity').then((m) => ({ default: m.IntegrityPage })))
 const VulnerabilitiesPage = lazy(() => import('./pages/Vulnerabilities').then((m) => ({ default: m.VulnerabilitiesPage })))
 
 // the minions list used to be the home page; its filters in an old link still lead there
@@ -89,6 +90,8 @@ function Gate() {
         <Route path="map" element={<MapPage />} />
         <Route path="patches" element={<PatchesPage />} />
         {session.mode !== 'live' && <Route path="vulnerabilities" element={<VulnerabilitiesPage />} />}
+        {/* the integrity check's baseline and Falco's alerts are kept by the server (the demo has its own) */}
+        {session.mode !== 'live' && <Route path="integrity" element={<IntegrityPage />} />}
         <Route path="keys" element={<KeysPage />} />
         <Route path="run" element={<RunPage />} />
         <Route path="query" element={<QueryPage />} />

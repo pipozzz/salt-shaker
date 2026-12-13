@@ -12,6 +12,8 @@ import { useAsync } from '../lib/hooks'
 import { overview, type AttentionItem, type AttentionLevel } from '../lib/overview'
 import { useSalt, useSession } from '../lib/session'
 import { useVulnApi } from '../lib/vulnapi'
+import { useIntegrityApi } from '../lib/integrityapi'
+import { integrityCheck } from '../lib/integrity'
 import { useChangesApi } from '../lib/changes'
 import { useRunbookRole, useRunbooksApi } from '../lib/runbooks'
 
@@ -45,6 +47,17 @@ export function OverviewPage() {
   // runs that wait for someone, however old, and the newest
   const runs = useAsync(() => (runbooksApi ? runbooksApi.runs().then((r) => [...r.waiting.filter((w) => !r.runs.some((x) => x.id === w.id)), ...r.runs]).catch(() => null) : Promise.resolve(null)), [runbooksApi, refreshes])
   const trend = useAsync(() => (mode === 'live' ? Promise.resolve(null) : vulnApi.trend(90).catch(() => null)), [vulnApi, mode, refreshes])
+  const integrityApi = useIntegrityApi()
+  const integrity = useAsync(
+    () =>
+      mode === 'live'
+        ? Promise.resolve(null)
+        : integrityApi
+            .overview()
+            .then((r) => ({ findings: r.findings.map((f) => ({ minion: f.minion, high: integrityCheck(f.check)?.severity === 'high' })), falco: r.falco }))
+            .catch(() => null),
+    [integrityApi, mode, refreshes],
+  )
 
   const o = overview({
     now,
@@ -58,6 +71,7 @@ export function OverviewPage() {
     approver: mode === 'demo' || session?.eauth === 'admin',
     runs: runs.data ?? null,
     me,
+    integrity: integrity.data ?? null,
   })
   const loading = keys.loading || compliance.loading || updates.loading || failed.loading || vulns.loading
   const minionsDown = o.minions.down ?? 0

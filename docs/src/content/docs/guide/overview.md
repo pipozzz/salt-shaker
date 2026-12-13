@@ -24,8 +24,8 @@ What to look at, critical first, each with a button to the page where it's dealt
 
 | Level | When |
 | --- | --- |
-| Critical | minions aren't responding; the highstate fails on a minion; a critical vulnerability has a fix; a critical vulnerability is past its [fix deadline](/salt-shaker/guide/vulnerabilities/#fix-deadlines) |
-| Warning | new minions wait for approval; minions drifted from their states; a high vulnerability has a fix; other vulnerabilities are past their fix deadline; jobs failed in the last day |
+| Critical | minions aren't responding; the highstate fails on a minion; the [integrity check](/salt-shaker/guide/integrity/) found a high-severity sign of a break-in; Falco posted critical alerts in the last day; a critical vulnerability has a fix; a critical vulnerability is past its [fix deadline](/salt-shaker/guide/vulnerabilities/#fix-deadlines) |
+| Warning | new minions wait for approval; the integrity check found medium-severity signs of a break-in; minions drifted from their states; a high vulnerability has a fix; other vulnerabilities are past their fix deadline; jobs failed in the last day |
 | Info | no compliance check or vulnerability scan in a week; accepted risks end within a week; fix deadlines within 3 days; minions have pending upgrades (when no fixable vulnerability is listed already) |
 
 When nothing is listed, it says *All clear*. The 90-day vulnerability trend is next to the list.

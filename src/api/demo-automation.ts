@@ -6,6 +6,7 @@ import { readRecipients } from '../lib/recipients'
 import { nextOpening, openingAt } from '../lib/windows'
 import { demoWindowList } from './demo-windows'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../lib/inventory'
+import { integritySql } from '../lib/integrity'
 import { checkQuery, osqueryCall, OSQUERY_LIBRARY } from '../lib/osquery'
 import { recordDemoAudit } from './demo-audit'
 import { reportMessage, type ReportStats } from '../lib/report'
@@ -22,6 +23,7 @@ const KINDS: Record<ScheduleKind, string> = {
   patches: 'Patch scan (pkg.list_upgrades)',
   vulns: 'Vulnerability scan (package inventory)',
   osquery: 'osquery query (alert on changes)',
+  integrity: 'Integrity check (signs of a break-in, with osquery)',
   function: 'Any function',
   runbook: 'A runbook',
 }
@@ -31,6 +33,8 @@ const EVENTS: Record<NotifyEvent, string> = {
   patches: 'A scheduled patch scan found upgrades',
   vulns: 'A scheduled vulnerability scan found critical or high vulnerabilities with a fix',
   osquery: "A scheduled osquery query's results changed since its last run",
+  integrity: 'A scheduled integrity check found signs of a break-in: something new or suspicious on a minion',
+  falco: 'Falco saw something suspicious happen on a minion (at FALCO_NOTIFY_PRIORITY or above)',
   acceptance: 'An accepted vulnerability risk ends within 3 days, or has ended',
   deadline: 'A vulnerability is due for a fix within 3 days, or past its fix deadline',
   approval: 'A change is waiting for an admin to approve it',
@@ -56,8 +60,8 @@ function call(s: Kind): [fun: string, arg: unknown[], kwarg: Record<string, unkn
   if (s.kind === 'compliance') return ['state.apply', [], { test: true }]
   if (s.kind === 'patches') return ['pkg.list_upgrades', [], { refresh: true }]
   if (s.kind === 'vulns') return ['cmd.run', [INVENTORY_SCRIPT], { ...INVENTORY_KWARG }]
-  if (s.kind === 'osquery') {
-    const c = osqueryCall(s.args?.sql ?? 'SELECT 1;')
+  if (s.kind === 'osquery' || s.kind === 'integrity') {
+    const c = osqueryCall(s.kind === 'integrity' ? integritySql() : (s.args?.sql ?? 'SELECT 1;'))
     return ['cmd.run', c.arg, c.kwarg]
   }
   return [s.fun ?? 'test.ping', s.args?.arg ?? [], s.args?.kwarg ?? {}]
@@ -132,6 +136,21 @@ seed(
   () => '2 ok · 0 failed',
 )
 
+seed(
+  {
+    name: 'Integrity check',
+    kind: 'integrity',
+    fun: null,
+    args: null,
+    target: '*',
+    targetType: 'glob',
+    cron: '0 */6 * * *',
+    lastSummary: { checked: 4, baselined: 0, found: 4, high: 4, findingMinions: 1, missing: 1, failed: 0, noreturn: 1, examples: [] },
+  },
+  () => 'ok',
+  () => '4 ok · 1 failed',
+)
+
 // runs the highstate on the web servers in Patch nights, through the runbook (no runs yet)
 schedules.push({
   id: ++id,
@@ -172,7 +191,7 @@ function runbookView(s: (typeof schedules)[number]) {
 }
 
 const channels: Channel[] = [
-  { id: 1, name: 'Ops Slack', kind: 'slack', url: 'https://hooks.slack.com/…7Qx2', events: ['drift', 'vulns', 'osquery', 'acceptance', 'deadline', 'job_failed', 'report'], enabled: true, lastSentAt: new Date(now - 3 * 3600_000).toISOString(), lastError: null },
+  { id: 1, name: 'Ops Slack', kind: 'slack', url: 'https://hooks.slack.com/…7Qx2', events: ['drift', 'vulns', 'osquery', 'integrity', 'falco', 'acceptance', 'deadline', 'job_failed', 'report'], enabled: true, lastSentAt: new Date(now - 3 * 3600_000).toISOString(), lastError: null },
   { id: 2, name: 'Incident webhook', kind: 'webhook', url: 'https://alerts.example.com/…ook', events: ['minion_down'], enabled: false, lastSentAt: null, lastError: null, signed: true },
 ]
 

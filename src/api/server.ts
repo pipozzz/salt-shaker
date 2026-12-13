@@ -3,6 +3,7 @@ import type { ReportMessage, ReportStats } from '../lib/report'
 import type { MaintenanceWindow } from '../lib/windows'
 import type { ResolvedStep, RunbookInput } from '../lib/runbook'
 import type { KnownErrorId } from '../lib/known-errors'
+import type { FalcoPriority } from '../lib/integrity'
 import { streamEvents } from './sse'
 import { SaltError, type Grains, type Lowstate, type SaltEvent, type Session, type Transport } from './types'
 
@@ -480,8 +481,8 @@ export const parseStoredArgs = (args: string | null): unknown[] => {
 
 // ---- automation (admin) ----
 
-export type ScheduleKind = 'compliance' | 'patches' | 'vulns' | 'osquery' | 'function' | 'runbook'
-export type NotifyEvent = 'drift' | 'patches' | 'vulns' | 'osquery' | 'acceptance' | 'deadline' | 'approval' | 'change' | 'schedule' | 'job_failed' | 'pending_key' | 'minion_down' | 'report' | 'runbook'
+export type ScheduleKind = 'compliance' | 'patches' | 'vulns' | 'osquery' | 'integrity' | 'function' | 'runbook'
+export type NotifyEvent = 'drift' | 'patches' | 'vulns' | 'osquery' | 'integrity' | 'falco' | 'acceptance' | 'deadline' | 'approval' | 'change' | 'schedule' | 'job_failed' | 'pending_key' | 'minion_down' | 'report' | 'runbook'
 
 export interface Schedule {
   id: number
@@ -1097,3 +1098,81 @@ export const vulns = {
 
 /** minion -> installed (binary) package -> the vulnerabilities with a fixed version */
 export type VulnFixes = Record<string, { ecosystem: string | null; packages: Record<string, Array<{ id: string; severity: Severity; fixed: string }>> }>
+
+/** Something the integrity check found on a minion: in its baseline, new (a finding), or accepted. */
+export interface IntegrityFinding {
+  id: number
+  minion: string
+  check: string
+  item: string
+  detail: string
+  state: 'baseline' | 'new' | 'accepted'
+  firstSeen: string
+  lastSeen: string
+  /** a finding that's no longer there (kept as evidence) */
+  goneAt: string | null
+  acceptedBy: string | null
+  acceptedAt: string | null
+}
+
+export interface IntegrityMinion {
+  minion: string
+  checkedAt: string
+  jid: string | null
+  error: string | null
+  /** null: no successful check yet, so no baseline */
+  baselineAt: string | null
+  baseline: number
+  accepted: number
+  findings: number
+}
+
+export interface IntegrityOverview {
+  findings: IntegrityFinding[]
+  minions: IntegrityMinion[]
+  schedules: Array<{ id: number; name: string; target: string; targetType: string; cron: string; enabled: boolean; lastRunAt: string | null }>
+  falco: {
+    /** whether Falco's URL was ever made (someone opened its setup) */
+    setUp: boolean
+    lastAt: string | null
+    /** alerts in the last 24 hours, the urgent ones (critical and up), and on how many minions */
+    day: number
+    urgent: number
+    minions: number
+    keep: FalcoPriority
+    notify: FalcoPriority
+  }
+}
+
+export interface FalcoEvent {
+  id: number
+  at: string
+  receivedAt: string
+  minion: string
+  hostname: string
+  rule: string
+  priority: FalcoPriority
+  output: string
+  /** JSON of Falco's output_fields and tags */
+  fields: string | null
+  tags: string | null
+  source: string | null
+}
+
+export const integrity = {
+  overview: (minion?: string) => request<IntegrityOverview>(`/api/integrity${minion ? `?minion=${encodeURIComponent(minion)}` : ''}`),
+  items: (minion: string) => request<{ items: IntegrityFinding[] }>(`/api/integrity/minions/${encodeURIComponent(minion)}/items`),
+  accept: (sel: { ids?: number[]; minion?: string }) => post<{ accepted: number }>('/api/integrity/accept', sel),
+  reset: (minion: string) => post<{ ok: true }>(`/api/integrity/minions/${encodeURIComponent(minion)}/reset`, {}),
+  falcoEvents: (q: { minion?: string; priority?: FalcoPriority; before?: number; limit?: number } = {}) => {
+    const p = new URLSearchParams()
+    if (q.minion) p.set('minion', q.minion)
+    if (q.priority) p.set('priority', q.priority)
+    if (q.before) p.set('before', String(q.before))
+    if (q.limit) p.set('limit', String(q.limit))
+    const qs = p.toString()
+    return request<{ events: FalcoEvent[]; more: boolean }>(`/api/falco/events${qs ? `?${qs}` : ''}`)
+  },
+  falcoSetup: () => request<{ url: string; keep: FalcoPriority; notify: FalcoPriority }>('/api/falco/setup'),
+  rotateFalcoToken: () => post<{ url: string }>('/api/falco/token', {}),
+}

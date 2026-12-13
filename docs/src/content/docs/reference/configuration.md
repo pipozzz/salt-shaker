@@ -33,6 +33,8 @@ The server is configured with environment variables.
 | `TZ` | `UTC` in the image | time zone for [schedules](/salt-shaker/guide/schedules/) and the [weekly report](/salt-shaker/guide/schedules/#weekly-report), e.g. `Europe/Bratislava` |
 | `PASSWORD_LOGIN` | `all` | `admins` allows passwords for admins only, as a break-glass next to [SSO](/salt-shaker/deploy/sso/) |
 | `FIX_DEADLINE_DAYS` | `critical:7,high:30` | days to fix a vulnerability in once a fix is out, by severity (`critical`, `high`, `medium`, `low`, `unknown`), e.g. `critical:3,high:14,medium:90`; `off` for no [fix deadlines](/salt-shaker/guide/vulnerabilities/#fix-deadlines) |
+| `FALCO_MIN_PRIORITY` | `notice` | [Falco](/salt-shaker/guide/integrity/#falco) alerts below this priority are dropped |
+| `FALCO_NOTIFY_PRIORITY` | `warning` | Falco alerts at or above this priority send the *Falco alerts* notification |
 | `OSV_API_URL` | `https://api.osv.dev` | where the [vulnerability check](/salt-shaker/guide/vulnerabilities/) asks about packages; another server with the OSV API works too |
 | `METRICS_TOKEN` | off | bearer token for the Prometheus endpoint `/metrics`, see [Monitoring](/salt-shaker/deploy/monitoring/) |
 | `STATIC_DIR` | `./dist` | where the built UI is served from |

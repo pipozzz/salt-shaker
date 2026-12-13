@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm'
 import { stateSummary } from '../src/lib/states'
 import { pruneAudit } from './audit'
+import { pruneFalco } from './falco'
 import { breather, PRUNE_ROWS } from './prune'
 import type { Db, Schema } from './db'
 import { jidOffset, jobEvents, jobsAfter, type JobDetail, type ListedJob } from './catchup'
@@ -418,6 +419,12 @@ export class HistoryRecorder {
         if (audit) console.log(`audit: pruned ${audit} entries older than ${this.auditDays} day${this.auditDays === 1 ? '' : 's'}`)
       } catch (err) {
         console.warn('audit: prune failed', err)
+      }
+      try {
+        const falco = await pruneFalco(this.db, this.schema, this.retentionDays)
+        if (falco) console.log(`falco: pruned ${falco} alerts older than ${this.retentionDays} days`)
+      } catch (err) {
+        console.warn('falco: prune failed', err)
       }
       let pruned = 0
       try {

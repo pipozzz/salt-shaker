@@ -3,6 +3,8 @@ import { and, desc, eq, inArray, isNull, ne } from 'drizzle-orm'
 import type { Db, Schema } from './db'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../src/lib/inventory'
 import { osqueryCall } from '../src/lib/osquery'
+import { integritySql } from '../src/lib/integrity'
+import { integrityMessage, recordIntegrity } from './integrity'
 import { osqueryDiff, osqueryMessage } from './osquery'
 import { isDryRun } from './history'
 import type { Notifier } from './notify'
@@ -17,6 +19,7 @@ export const SCHEDULE_KINDS = {
   patches: 'Patch scan (pkg.list_upgrades)',
   vulns: 'Vulnerability scan (package inventory)',
   osquery: 'osquery query (alert on changes)',
+  integrity: 'Integrity check (signs of a break-in, with osquery)',
   function: 'Any function',
   runbook: 'A runbook',
 } as const
@@ -53,6 +56,10 @@ export function lowstateFor(s: Pick<ScheduleRow, 'id' | 'name' | 'kind' | 'fun' 
   if (s.kind === 'patches') return { ...base, fun: 'pkg.list_upgrades', arg: [], kwarg: { refresh: true } }
   if (s.kind === 'vulns') return { ...base, fun: 'cmd.run', arg: [INVENTORY_SCRIPT], kwarg: { ...INVENTORY_KWARG } }
   const args = s.args ? (JSON.parse(s.args) as { arg?: unknown[]; kwarg?: Record<string, unknown>; sql?: string }) : {}
+  if (s.kind === 'integrity') {
+    const call = osqueryCall(integritySql())
+    return { ...base, fun: 'cmd.run', arg: call.arg, kwarg: call.kwarg as Record<string, unknown> }
+  }
   if (s.kind === 'osquery') {
     const call = osqueryCall(args.sql ?? 'SELECT 1;')
     return { ...base, fun: 'cmd.run', arg: call.arg, kwarg: call.kwarg as Record<string, unknown> }
@@ -314,6 +321,12 @@ export class Scheduler {
         summary = d
         const msg = osqueryMessage(s.name, target, d, jid)
         if (!d.baseline && d.added + d.removed > 0) await this.notifier.emit('osquery', msg)
+        await this.notifier.emit('schedule', msg)
+      } else if (s.kind === 'integrity') {
+        const r = await recordIntegrity(this.db, this.schema, rows, jid, p.minions.length)
+        summary = { ...r, findings: undefined }
+        const msg = integrityMessage(s.name, target, r)
+        if (r.found > 0) await this.notifier.emit('integrity', msg)
         await this.notifier.emit('schedule', msg)
       } else if (s.kind === 'vulns' && this.vulns) {
         // matching against OSV.dev can take a while the first time; don't hold up other schedules

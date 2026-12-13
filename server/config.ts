@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { falcoPriority, type FalcoPriority } from '../src/lib/integrity'
 import { masterHostFrom } from '../src/lib/master'
 import { parseFixDeadlines, type FixDeadlines } from './vulns'
 
@@ -57,6 +58,8 @@ export interface Config {
   oidc: OidcConfig | null
   /** Bearer token for GET /metrics (Prometheus); the endpoint is off without one. */
   metricsToken: string | null
+  /** Falco alerts below this priority are dropped; at or above `notify`, they notify */
+  falco: { keep: FalcoPriority; notify: FalcoPriority }
 }
 
 export interface OidcConfig {
@@ -138,6 +141,7 @@ export function loadConfig(): Config {
     passwordLogin: process.env.PASSWORD_LOGIN === 'admins' ? 'admins' : 'all',
     oidc: loadOidc(),
     metricsToken: process.env.METRICS_TOKEN?.trim() || null,
+    falco: { keep: falcoPriority(process.env.FALCO_MIN_PRIORITY) ?? 'notice', notify: falcoPriority(process.env.FALCO_NOTIFY_PRIORITY) ?? 'warning' },
     historyDays: Math.max(1, Number(process.env.JOB_RETENTION_DAYS ?? 90) || 90),
     auditDays: Math.max(0, Math.floor(Number(process.env.AUDIT_RETENTION_DAYS ?? 0)) || 0),
     fixDeadlines: parseFixDeadlines(process.env.FIX_DEADLINE_DAYS),

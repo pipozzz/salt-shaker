@@ -15,6 +15,7 @@ Both pages need the server, and only admins manage them; the demo has a few to t
 - **Compliance check**: `state.apply test=True`, the same as the [Compliance](/salt-shaker/guide/compliance/) page.
 - **Patch scan**: `pkg.list_upgrades`, the same as [Patches](/salt-shaker/guide/patches/).
 - **Vulnerability scan**: lists the installed packages for [Vulnerabilities](/salt-shaker/guide/vulnerabilities/).
+- **Integrity check**: looks for signs of a break-in with osquery, such as new SSH keys, accounts, cron jobs or ports since a minion's baseline, and programs running from `/tmp`. See [Integrity](/salt-shaker/guide/integrity/).
 - **osquery query**: runs a [Query](/salt-shaker/guide/query/#watching-a-query) and compares its rows with the previous run, so you hear about a new port, account or SSH key. **Watch…** on the Query page starts one from the query you're looking at.
 - **A runbook**, with its values: the steps of a [runbook](/salt-shaker/guide/runbooks/#on-a-schedule), one after another, each waiting for the last.
 - **Any function**, with arguments, for example `saltutil.sync_all`. **Schedule…** on the [Run](/salt-shaker/guide/run/) page starts one from the function and target you're about to run.
@@ -55,6 +56,8 @@ Removing a window frees the schedules that waited for it; they run on their cron
 | Patches | a scheduled patch scan found upgrades |
 | Vulnerabilities | a scheduled vulnerability scan found critical or high vulnerabilities that an upgrade fixes |
 | Query changes | a scheduled osquery query returned rows that weren't there last time, or lost some |
+| Integrity check | a scheduled [integrity check](/salt-shaker/guide/integrity/) found something new or suspicious on a minion |
+| Falco alerts | [Falco](/salt-shaker/guide/integrity/#falco) posted an alert at `FALCO_NOTIFY_PRIORITY` or above; once per rule and minion every 15 minutes |
 | Risk acceptances | an accepted vulnerability risk ends within 3 days, and again when it has ended |
 | Fix deadlines | a vulnerability's [fix deadline](/salt-shaker/guide/vulnerabilities/#fix-deadlines) is 3 days away, and again when it has passed |
 | Every scheduled run | any schedule finished, with its summary |

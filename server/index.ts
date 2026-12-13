@@ -49,6 +49,7 @@ import { narrowRead, pick, refuseRead, sees, visibleEvent, visibleList, type Vis
 import { vulnRoutes } from './routes/vulns'
 import { inviteRoutes } from './invites'
 import { securityRoutes } from './routes/security'
+import { integrityRoutes } from './routes/integrity'
 import { Scheduler } from './scheduler'
 import { authorize, jidOf } from './policy'
 import { isRole, ROLE_PERMS, type Role } from './roles'
@@ -239,7 +240,8 @@ app.on(['GET', 'POST'], '/api/auth/*', async (c) => {
 
 app.use('/api/*', async (c, next) => {
   // runbook webhooks check their own secret; their bearer token isn't an API token
-  if (c.req.path.startsWith('/api/hooks/')) {
+  // and so does Falco, with the token in its URL
+  if (c.req.path.startsWith('/api/hooks/') || c.req.path.startsWith('/api/ingest/')) {
     c.set('user', null)
     c.set('expiresAt', null)
     c.set('via', 'session')
@@ -606,6 +608,7 @@ if (background) runbookRunner.start()
 scheduler.runbooks = runbookScheduler({ db, schema, runner: runbookRunner, notifier, audit, approval: config.approval })
 // before automation: its admin-only middleware covers /api/* from where it's mounted
 // first: Slack signs its requests instead of signing in, and targetRoutes' guard covers every /api route after it
+app.route('/api', integrityRoutes({ db, schema, notifier, audit, publicUrl: config.publicUrl, falco: config.falco, visibleTo }))
 app.route('/api', slackRoutes({ db, schema, secret: config.slackSigningSecret, publicUrl: config.publicUrl, saltAs, audit }))
 app.route('/api', windowRoutes({ db, schema, audit }))
 app.route('/api', runbookRoutes({ db, schema, runner: runbookRunner, notifier, audit, approval: config.approval, visibleTo }))

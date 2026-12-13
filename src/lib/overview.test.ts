@@ -141,4 +141,15 @@ describe('overview', () => {
     expect(overview({ ...base, runs, approver: false, me: 'olga' }).attention.map((a) => a.id)).toEqual(['run-2', 'run-3'])
     expect(overview({ ...base, runs, approver: false, me: 'bob' }).attention.map((a) => a.id)).toEqual(['run-2'])
   })
+
+  it('says when the integrity check found signs of a break-in, and when Falco raised critical alerts', () => {
+    const quiet = overview({ ...base, integrity: { findings: [], falco: { urgent: 0, day: 3, minions: 1 } } })
+    expect(quiet.attention.map((a) => a.id)).toEqual([])
+    const o = overview({ ...base, integrity: { findings: [{ minion: 'web-02', high: false }, { minion: 'db-01', high: true }, { minion: 'db-01', high: true }], falco: { urgent: 2, day: 5, minions: 2 } } })
+    expect(o.attention.map((a) => [a.id, a.level, a.title, a.detail, a.to])).toEqual([
+      ['integrity', 'critical', '3 signs of a break-in on 2 minions', 'db-01, web-02', '/integrity'],
+      ['falco', 'critical', '2 critical Falco alerts in the last day', '5 alerts in all, on 2 minions', '/integrity?tab=falco'],
+    ])
+    expect(overview({ ...base, integrity: { findings: [{ minion: 'web-02', high: false }], falco: { urgent: 0, day: 0, minions: 0 } } }).attention[0].level).toBe('warning')
+  })
 })

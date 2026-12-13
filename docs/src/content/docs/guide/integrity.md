@@ -49,6 +49,29 @@ Something that leaves the baseline is forgotten, so it's new again if it comes b
 
 Each run's summary on Schedules says how many findings were new. The **Integrity check** notification event alerts with the findings. High-severity findings are sent as errors.
 
+## Acting on what turned up
+
+An admin who may run `cmd.run` can deal with a finding from where it's listed. The red buttons next to it fit what it is:
+
+| Finding | Action | What it does on the minion |
+| --- | --- | --- |
+| A program running from a temporary directory, or a process whose program is gone | **Kill process** | Kills every process running that program. |
+| A setuid program in a temporary directory, `/etc/ld.so.preload`, a program in a temporary directory, a sudo rule in `/etc/sudoers.d` | **Quarantine file** | Moves the file into the quarantine, unreadable. A sudo rule goes with its whole file. |
+| An account, a second uid 0 account, a login from a new place | **Lock account** | Turns its password off, expires the account (which also stops SSH key logins), sets its shell to nologin and kills its processes. Never root. For a uid 0 account its processes are root's, so they keep running: isolate the minion to cut them off. |
+| An authorized SSH key | **Remove key** | Takes the key out of its `authorized_keys`, keeping the old file. |
+| A cron job | **Disable job** | Comments out its line, keeping the old file; a user's crontab is changed with `crontab`, so cron sees it. |
+| A service | **Stop service** | Stops and disables it. Never `salt-minion`. |
+| A listening port | **Kill listener** | Kills the process listening on it, unless that's systemd's socket activation or `salt-minion`. |
+| A login from a new address | **Block address** | Drops everything from that address, with nftables or iptables. |
+
+**Isolate**, next to a minion's findings, on a Falco alert of priority `error` or worse, and in the **Act…** menu on **Minions**, cuts the minion off from everything but the Salt master and itself, SSH included. Whoever is on it can't reach anything else, and Salt still can, so you can look at it, take files off it and run the actions above. The master's address is the one the minion is connected to on 4505 or 4506; when it can't tell, isolation is refused rather than risk losing the minion. **Lift isolation** and **Lift blocks** in the same menu undo it.
+
+Every action asks first and shows the script it runs. It runs on that one minion as a `cmd.run` job, so it's in the job history and the [audit log](/salt-shaker/guide/users-audit/) with its script, and it prints what it did. What it moves or changes is kept under `/var/lib/salt-shaker/quarantine/<time>/` on the minion, at its original path. After a successful action you can accept the finding; otherwise the next check marks it *gone*.
+
+:::caution
+Firewall rules from **Block address** and **Isolate** aren't saved, so a reboot lifts them. That's a way back if isolation cuts off more than it should, and a reason to rebuild a compromised minion rather than reboot it. None of the actions remove what an intruder may have hidden elsewhere: they stop the damage while you look.
+:::
+
 ## Falco
 
 The **Falco** tab lists the alerts Falco posted, newest first, with their priority, rule and Falco's own description. Filter by priority, or open the page from a minion to see that minion's alerts.
@@ -86,4 +109,4 @@ A noisy rule doesn't flood the channels: each rule notifies once per minion ever
 
 - The [Overview](/salt-shaker/guide/overview/) lists findings as *signs of a break-in*, critical when one is high severity, and critical Falco alerts of the last day.
 - A minion's page says when it has findings or Falco alerts from the last day, with a link here.
-- Accepting findings, new baselines and new Falco tokens are in the [audit log](/salt-shaker/guide/users-audit/).
+- Accepting findings, new baselines and new Falco tokens are in the [audit log](/salt-shaker/guide/users-audit/), and so is every action, as the `cmd.run` job it runs.

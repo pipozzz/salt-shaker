@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { Activity, CalendarClock, Check, Fingerprint, KeyRound, Play, RotateCcw, ScanEye, ServerCrash, ShieldAlert, ShieldCheck, X } from 'lucide-react'
+import { Activity, CalendarClock, Check, Fingerprint, KeyRound, Play, RotateCcw, ScanEye, ServerCrash, ShieldAlert, ShieldBan, ShieldCheck, X, Zap } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import type { FalcoEvent, IntegrityFinding, IntegrityMinion } from '../api/server'
@@ -10,6 +10,7 @@ import { useAutomationApi, useCanSchedule } from '../lib/automation'
 import { relTime } from '../lib/format'
 import { useAsync } from '../lib/hooks'
 import { atLeast, FALCO_INSTALL_KWARG, FALCO_PRIORITIES, falcoInstallScript, INTEGRITY_CHECKS, integrityCheck, type FalcoPriority } from '../lib/integrity'
+import { actionResult, findingActions, INTEGRITY_ACTION_KWARG, MINION_ACTIONS, type IntegrityAction } from '../lib/integrity-actions'
 import { useIntegrityApi } from '../lib/integrityapi'
 import { useCan, useSession } from '../lib/session'
 import { useJob } from '../lib/useJob'
@@ -33,6 +34,9 @@ export function IntegrityPage() {
   const api = useIntegrityApi()
   const { session } = useSession()
   const admin = session?.mode === 'demo' || (session?.mode === 'server' && session.eauth === 'admin')
+  const can = useCan()
+  // acting on a minion is a cmd.run job, so it takes that permission too
+  const canAct = admin && can('local', 'cmd.run')
   const [params, setParams] = useSearchParams()
   const only = params.get('minion') ?? undefined
   const [tab, setTab] = useState<Tab>((params.get('tab') as Tab) || 'findings')
@@ -84,9 +88,9 @@ export function IntegrityPage() {
               { value: 'falco', label: 'Falco' },
             ]}
           />
-          {tab === 'findings' && <Findings findings={findings} admin={admin} onChange={data.reload} />}
-          {tab === 'minions' && <Minions minions={o.minions} admin={admin} onChange={data.reload} />}
-          {tab === 'falco' && <Falco minion={only} admin={admin} falco={o.falco} onChange={data.reload} />}
+          {tab === 'findings' && <Findings findings={findings} admin={admin} canAct={canAct} onChange={data.reload} />}
+          {tab === 'minions' && <Minions minions={o.minions} admin={admin} canAct={canAct} onChange={data.reload} />}
+          {tab === 'falco' && <Falco minion={only} admin={admin} canAct={canAct} falco={o.falco} onChange={data.reload} />}
         </div>
       )}
     </>
@@ -147,8 +151,9 @@ function SeverityBadge({ check }: { check: string }) {
   return <Badge tone={c?.severity === 'high' ? 'red' : 'amber'}>{c?.severity === 'high' ? 'High' : 'Medium'}</Badge>
 }
 
-function Findings({ findings, admin, onChange }: { findings: IntegrityFinding[]; admin: boolean; onChange: () => void }) {
+function Findings({ findings, admin, canAct, onChange }: { findings: IntegrityFinding[]; admin: boolean; canAct: boolean; onChange: () => void }) {
   const api = useIntegrityApi()
+  const [acting, setActing] = useState<{ minion: string; action: IntegrityAction; finding?: IntegrityFinding } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const accept = async (key: string, sel: { ids?: number[]; minion?: string }) => {
@@ -187,11 +192,18 @@ function Findings({ findings, admin, onChange }: { findings: IntegrityFinding[];
             }
             subtitle={`${list.length} new ${list.length === 1 ? 'finding' : 'findings'}`}
             actions={
-              admin && list.length > 1 ? (
-                <Button size="sm" icon={<Check className="size-3.5" />} loading={busy === minion} onClick={() => void accept(minion, { minion })}>
-                  Accept all
-                </Button>
-              ) : undefined
+              <>
+                {canAct && (
+                  <Button size="sm" variant="danger" icon={<ShieldBan className="size-3.5" />} onClick={() => setActing({ minion, action: MINION_ACTIONS.isolate })} aria-label={`Isolate ${minion}`}>
+                    Isolate
+                  </Button>
+                )}
+                {admin && list.length > 1 && (
+                  <Button size="sm" icon={<Check className="size-3.5" />} loading={busy === minion} onClick={() => void accept(minion, { minion })}>
+                    Accept all
+                  </Button>
+                )}
+              </>
             }
           />
           <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/70" aria-label={`Findings on ${minion}`}>
@@ -213,7 +225,14 @@ function Findings({ findings, admin, onChange }: { findings: IntegrityFinding[];
                       {f.detail && <p className="mt-0.5 font-mono text-xs break-all text-zinc-500 dark:text-zinc-400">{f.detail}</p>}
                       {c && <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">{c.why}</p>}
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {canAct &&
+                        !f.goneAt &&
+                        findingActions(f).map((a) => (
+                          <Button key={a.id} size="sm" variant="danger" icon={<Zap className="size-3.5" />} onClick={() => setActing({ minion, action: a, finding: f })} aria-label={`${a.label}: ${c?.title ?? f.check} on ${minion}`}>
+                            {a.label}
+                          </Button>
+                        ))}
                       <span className="text-xs whitespace-nowrap text-zinc-500 dark:text-zinc-400" title={new Date(f.firstSeen).toLocaleString()}>
                         found {ago(f.firstSeen)}
                       </span>
@@ -233,13 +252,99 @@ function Findings({ findings, admin, onChange }: { findings: IntegrityFinding[];
         {admin
           ? 'Accept what you know about: it joins the baseline and isn’t reported again. A finding that’s gone goes away when accepted.'
           : 'An admin accepts what is known to be fine.'}
+        {canAct && ' The red buttons act on the minion, each after you confirm it: what they change is kept under /var/lib/salt-shaker/quarantine there.'}
       </p>
+      {acting && <ActionModal {...acting} onClose={() => setActing(null)} onChange={onChange} />}
     </div>
   )
 }
 
-function Minions({ minions, admin, onChange }: { minions: IntegrityMinion[]; admin: boolean; onChange: () => void }) {
+/**
+ * Confirms an action, runs it on the one minion as a cmd.run job, and says what it did; after one
+ * that dealt with a finding, offers to accept it (else the next check marks it gone).
+ */
+function ActionModal({ minion, action, finding, onClose, onChange }: { minion: string; action: IntegrityAction; finding?: IntegrityFinding; onClose: () => void; onChange: () => void }) {
   const api = useIntegrityApi()
+  const job = useJob()
+  const [error, setError] = useState<Error | null>(null)
+  const [accepted, setAccepted] = useState(false)
+  const run = async () => {
+    setError(null)
+    try {
+      await job.start(minion, 'list', 'cmd.run', [action.script], { ...INTEGRITY_ACTION_KWARG })
+    } catch (e) {
+      setError(e as Error)
+    }
+  }
+  const accept = async () => {
+    if (!finding) return
+    try {
+      await api.accept({ ids: [finding.id] })
+      setAccepted(true)
+      onChange()
+    } catch (e) {
+      setError(e as Error)
+    }
+  }
+  const r = job.run
+  const ret = r?.results[minion]
+  const res = ret === undefined ? null : actionResult(ret)
+  const lost = !!r && ret === undefined && (r.done || r.gaveUp.includes(minion))
+  return (
+    <Modal open onClose={onClose} title={`${action.label} on ${minion}`}>
+      <div className="space-y-4 text-sm">
+        <p>{action.what}</p>
+        {finding && (
+          <p className="font-mono text-xs break-all text-zinc-600 dark:text-zinc-400">
+            {integrityCheck(finding.check)?.title ?? finding.check}: {finding.item}
+          </p>
+        )}
+        <details className="text-xs">
+          <summary className="cursor-pointer text-zinc-500 dark:text-zinc-400">The script it runs</summary>
+          <pre className="mt-2 max-h-64 overflow-auto rounded-lg bg-zinc-50 p-3 font-mono whitespace-pre-wrap dark:bg-zinc-950">{action.script}</pre>
+        </details>
+        {error && <ErrorBox error={error} />}
+        {res && (
+          <p role="status" className={clsx('rounded-lg p-3 font-mono text-xs break-all', res.failed ? 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-400' : 'bg-green-50 text-green-800 dark:bg-green-950/40 dark:text-green-300')}>
+            {res.failed ? 'Failed: ' : ''}
+            {res.text}
+          </p>
+        )}
+        {lost && <p className="text-amber-700 dark:text-amber-400">{minion} didn&apos;t answer: look in the job history for the job {r.jid}.</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          {!r ? (
+            <>
+              <Button onClick={onClose}>Cancel</Button>
+              <Button variant="danger" icon={<Zap className="size-4" />} onClick={() => void run()}>
+                {action.label}
+              </Button>
+            </>
+          ) : !r.done && !res ? (
+            <Button variant="danger" loading>
+              {action.label}
+            </Button>
+          ) : (
+            <>
+              {finding && res && !res.failed && !accepted && (
+                <Button icon={<Check className="size-4" />} onClick={() => void accept()}>
+                  Accept finding
+                </Button>
+              )}
+              {accepted && <span className="self-center text-xs text-zinc-500 dark:text-zinc-400">Accepted.</span>}
+              <Button variant="primary" onClick={onClose}>
+                Done
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function Minions({ minions, admin, canAct, onChange }: { minions: IntegrityMinion[]; admin: boolean; canAct: boolean; onChange: () => void }) {
+  const api = useIntegrityApi()
+  const [acting, setActing] = useState<{ minion: string; action: IntegrityAction } | null>(null)
   const [showing, setShowing] = useState<string | null>(null)
   const [resetting, setResetting] = useState<string | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -304,6 +409,24 @@ function Minions({ minions, admin, onChange }: { minions: IntegrityMinion[]; adm
                 <td className="px-4 py-2">{m.accepted || '—'}</td>
                 <td className="px-4 py-2">{m.findings ? <Badge tone="red">{m.findings}</Badge> : '—'}</td>
                 <td className="px-4 py-2 text-right whitespace-nowrap">
+                  {canAct && (
+                    <Select
+                      aria-label={`Act on ${m.minion}`}
+                      className="mr-2 w-auto py-1 text-xs"
+                      value=""
+                      onChange={(e) => {
+                        const a = MINION_ACTIONS[e.target.value as keyof typeof MINION_ACTIONS]
+                        if (a) setActing({ minion: m.minion, action: a })
+                      }}
+                    >
+                      <option value="">Act…</option>
+                      {Object.values(MINION_ACTIONS).map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
                   {m.baselineAt && (
                     <Button size="sm" variant="ghost" onClick={() => setShowing(m.minion)}>
                       Show items
@@ -321,6 +444,7 @@ function Minions({ minions, admin, onChange }: { minions: IntegrityMinion[]; adm
         </table>
       </div>
       {showing && <ItemsModal minion={showing} onClose={() => setShowing(null)} />}
+      {acting && <ActionModal {...acting} onClose={() => setActing(null)} onChange={onChange} />}
     </Card>
   )
 }
@@ -351,9 +475,10 @@ function ItemsModal({ minion, onClose }: { minion: string; onClose: () => void }
   )
 }
 
-function Falco({ minion, admin, falco, onChange }: { minion?: string; admin: boolean; falco: { setUp: boolean; lastAt: string | null; keep: FalcoPriority; notify: FalcoPriority }; onChange: () => void }) {
+function Falco({ minion, admin, canAct, falco, onChange }: { minion?: string; admin: boolean; canAct: boolean; falco: { setUp: boolean; lastAt: string | null; keep: FalcoPriority; notify: FalcoPriority }; onChange: () => void }) {
   const api = useIntegrityApi()
   const [priority, setPriority] = useState<FalcoPriority | ''>('')
+  const [isolating, setIsolating] = useState<string | null>(null)
   const [pages, setPages] = useState<FalcoEvent[][]>([])
   const first = useAsync(() => api.falcoEvents({ minion, priority: priority || undefined, limit: 50 }), [api, minion, priority])
   const [more, setMore] = useState<boolean | null>(null)
@@ -416,6 +541,11 @@ function Falco({ minion, admin, falco, onChange }: { minion?: string; admin: boo
                   <span className="ml-auto text-xs text-zinc-500 dark:text-zinc-400" title={new Date(e.at).toLocaleString()}>
                     {ago(e.at)}
                   </span>
+                  {canAct && atLeast(e.priority, 'error') && (
+                    <Button size="sm" variant="danger" icon={<ShieldBan className="size-3.5" />} onClick={() => setIsolating(e.minion)} aria-label={`Isolate ${e.minion}: ${e.rule}`}>
+                      Isolate
+                    </Button>
+                  )}
                 </p>
                 <p className="mt-1 font-mono text-xs break-all text-zinc-600 dark:text-zinc-400">{e.output}</p>
               </li>
@@ -430,6 +560,7 @@ function Falco({ minion, admin, falco, onChange }: { minion?: string; admin: boo
           </div>
         )}
       </Card>
+      {isolating && <ActionModal minion={isolating} action={MINION_ACTIONS.isolate} onClose={() => setIsolating(null)} onChange={onChange} />}
     </div>
   )
 }

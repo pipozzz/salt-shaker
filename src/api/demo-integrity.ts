@@ -1,6 +1,7 @@
 import { recordDemoAudit } from './demo-audit'
 import type { FalcoEvent, IntegrityFinding, IntegrityMinion, integrity } from './server'
 import { atLeast, type FalcoPriority } from '../lib/integrity'
+import { INTEGRITY_ACTION_MARKER, QUARANTINE_DIR } from '../lib/integrity-actions'
 
 /*
  * The demo's integrity check and Falco alerts, kept in the browser. The story: someone got into
@@ -156,4 +157,37 @@ export const demoIntegrity: typeof integrity = {
     recordDemoAudit({ username: 'demo', client: 'admin', fun: 'falco.rotate_token', target: 'falco', outcome: 'ok' })
     return delay({ url: falcoUrl() })
   },
+}
+
+/** What an action script (lib/integrity-actions) prints on a demo minion: its success line. */
+export function demoIntegrityAction(cmd: string): string {
+  const id = cmd.match(new RegExp(`${INTEGRITY_ACTION_MARKER} (\\S+)`))?.[1]
+  const v = (name: string) => cmd.match(new RegExp(`^${name}='([^']*)'`, 'm'))?.[1] ?? ''
+  const q = `${QUARANTINE_DIR}/${new Date().toISOString().replace(/[-:]|\.\d+/g, '').slice(0, 15)}Z-4242`
+  switch (id) {
+    case 'kill':
+      return `killed 1 process(es) running ${v('P')}`
+    case 'quarantine':
+      return `moved ${v('F')} to ${q}${v('F')}`
+    case 'lock':
+      return `locked ${v('U')}: password off, account expired, shell /usr/sbin/nologin, its processes killed`
+    case 'remove-key':
+      return `removed the key ending ${v('K')} from ${v('F')} (the old file is in ${q}${v('F')})`
+    case 'disable-cron':
+      return `commented out the job in ${v('F')} (the old file is in ${q}${v('F')})`
+    case 'stop-service':
+      return `stopped and disabled ${v('S')}`
+    case 'kill-listener':
+      return `killed what listened on ${v('PROTO')}/${v('PORT')}: python3(18422)`
+    case 'block':
+      return `dropping everything from ${v('A')} (until reboot, or Lift blocks)`
+    case 'unblock':
+      return 'address blocks lifted'
+    case 'isolate':
+      return 'isolated: only the master (10.0.0.2) gets through, until reboot or Lift isolation'
+    case 'unisolate':
+      return 'isolation lifted'
+    default:
+      return `FAILED: unknown action ${id}`
+  }
 }

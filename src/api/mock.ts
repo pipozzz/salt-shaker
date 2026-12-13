@@ -1,6 +1,8 @@
 import type { HistoryJob, MinionUpdates } from './server'
 import { STATE_FUNS, type RunReturn } from '../lib/failures'
 import { FALCO_INSTALL_MARKER } from '../lib/integrity'
+import { INTEGRITY_ACTION_MARKER } from '../lib/integrity-actions'
+import { demoIntegrityAction } from './demo-integrity'
 import { OSQUERY_INSTALL_MARKER } from '../lib/osquery'
 import { demoOsquery } from './demo-osquery'
 import { recordDemoAudit, saltArgs } from './demo-audit'
@@ -349,6 +351,7 @@ function execute(id: string, fun: string, arg: unknown[], kwarg: Record<string, 
     case 'cmd.run': {
       const cmd = String(arg[0] ?? '')
       if (cmd.includes(FALCO_INSTALL_MARKER)) return 'Falco version: 0.45.2 (x86_64)'
+      if (cmd.includes(INTEGRITY_ACTION_MARKER)) return demoIntegrityAction(cmd)
       if (cmd.startsWith('osqueryi') || cmd.includes(OSQUERY_INSTALL_MARKER)) return demoOsquery(id, String(g.os), String(g.osrelease), cmd, String(kwarg.stdin ?? ''))
       if (cmd.startsWith('uptime')) return ` ${new Date().toTimeString().slice(0, 8)} up ${rand(2, 90)} days,  ${rand(0, 23)}:${String(rand(0, 59)).padStart(2, '0')},  0 users,  load average: 0.${rand(0, 99)}, 0.${rand(0, 99)}, 0.${rand(0, 99)}`
       if (cmd.startsWith('hostname')) return id

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.56.0
+
+**Integrity**
+
+- **Signs of a break-in**: a new **Integrity** page and schedule kind **Integrity check**, which reads each minion with one osquery query. A minion's first check is its baseline. Later checks report new SSH keys, accounts that can log in, sudo rules, cron jobs, running services, listening ports, logins from new places and processes whose program was deleted. A second uid 0 account, `/etc/ld.so.preload`, programs running from `/tmp`, `/var/tmp` or `/dev/shm` and setuid files there are reported from the first check. A finding stays, marked *gone*, after it disappears from the minion, until an admin accepts it. **New baseline** starts a minion over. The page offers to schedule the check every six hours. See [Integrity](https://pipozzz.github.io/salt-shaker/guide/integrity/).
+- **Falco**: **Install on minions** installs [Falco](https://falco.org) with its modern eBPF probe (apt or dnf/yum) and has it post its alerts to `/api/ingest/falco/<token>`. The alerts are listed by minion and filtered by priority. Alerts from `FALCO_MIN_PRIORITY` (default `notice`) are kept, and from `FALCO_NOTIFY_PRIORITY` (default `warning`) they notify, once per rule and minion every 15 minutes. **New token** replaces the token.
+- **Act on what turned up**: admins who may run `cmd.run` can act on a finding from its row: **Kill process**, **Quarantine file**, **Lock account**, **Remove key**, **Disable job**, **Stop service**, **Kill listener** or **Block address**. **Isolate**, on a minion's findings, on Falco alerts of `error` or worse and on **Minions**, cuts a minion off from everything but the Salt master; **Lift isolation** and **Lift blocks** undo it. Each action asks first, shows its script and runs as a `cmd.run` job on that minion, so it's in the job history and the audit log. What it changes is kept under `/var/lib/salt-shaker/quarantine` on the minion. Firewall rules last until a reboot.
+- New notification events **Integrity check** and **Falco alerts**. The Overview lists findings as signs of a break-in and critical Falco alerts from the last day, and a minion's page says when it has either.
+
+**Upgrading**
+
+- Adds the `integrity_item`, `integrity_minion`, `falco_event` and `ingest_token` tables; the migrations run on start.
+- The integrity check needs osquery on the minions. Falco needs a kernel with BTF (usually 5.8 or newer), and the minions must reach the server's `PUBLIC_URL`.
+
 ## 1.55.0
 
 **Results**

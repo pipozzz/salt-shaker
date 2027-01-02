@@ -12,6 +12,7 @@ sidebar: { order: 3 }
 
 1. **A scan** lists each minion's installed packages. It runs a short shell script with `cmd.run` (`dpkg-query`, `rpm` or `apk`, and `uname -r` for the running kernel's release, all read-only) and shows up in Jobs like any other job. Nothing is installed on the minions.
 2. **The server** matches the package versions against [OSV.dev](https://osv.dev), which collects the distributions' own security trackers: the Debian Security Tracker, Ubuntu's CVE tracker, AlmaLinux and Rocky Linux errata and Alpine's secdb. Every package version in the fleet is asked about once, and the answers are cached in the database: package versions for 12 hours, vulnerability records until OSV.dev reports a change. The running kernel's release isn't sent; the server uses it to tell [which installed kernel runs](#kernels).
+3. **For Ubuntu**, the server then looks up what Ubuntu itself says about each CVE that has no fix yet, in the files Canonical publishes with its [security notices](https://github.com/canonical/ubuntu-security-notices), and shows it next to *no fix yet* (see [Ubuntu's own status](#ubuntus-own-status)). The report doesn't wait for it.
 
 The first check of a fleet fetches every vulnerability record once and can take a minute; the page shows the progress and fills in when it's done. After that, a new scan is checked in seconds.
 
@@ -38,6 +39,30 @@ The [Minions](/salt-shaker/guide/minions/) list gets a **Vulnerabilities** colum
 ### Severity
 
 The rating is the distribution's own when it has one: Ubuntu's priority, the Red Hat style rating of AlmaLinux and Rocky Linux advisories, or Debian's urgency. Distributions rate a CVE for how the package is built and used there, so it can be lower than the CVSS score; Debian, for instance, marks disputed issues *unimportant*. Without a distribution rating, the CVSS v3 base score decides (9.0 and up critical, 7.0 high, 4.0 medium). The score is shown next to the rating. *Unrated* means neither is known yet.
+
+### Ubuntu's own status
+
+OSV.dev says that a vulnerability has no fix in an Ubuntu release, but not why. On Ubuntu minions, Ubuntu's own status follows *no fix yet*:
+
+| On the page | Ubuntu's word | What it means |
+|---|---|---|
+| fix on its way | pending | vulnerable, and a fix is being worked on |
+| needs fixing | needed | vulnerable, and needs a fix |
+| deferred | deferred | vulnerable, with the fix put off for now |
+| won't be fixed | ignored | vulnerable, and Ubuntu decided not to fix it in this release |
+| not assessed yet | needs triage | Ubuntu hasn't looked yet at whether the package is vulnerable |
+| affected | affected | vulnerable, without a word on when a fix comes |
+| Ubuntu says not affected | not affected | OSV.dev lists it for this version all the same |
+| Ubuntu says fixed | fixed | OSV.dev names no version with the fix yet |
+| status only for Ubuntu Pro | | Ubuntu only has a status for this package in this release under [Ubuntu Pro](https://ubuntu.com/pro); the package may be vulnerable, and if there's a fix, it's only there |
+| status unknown | | it couldn't be read yet, or Ubuntu has none for this package in this release |
+
+- The status explains a finding and changes nothing else. Whatever it is, the vulnerability stays in the list and in every count, without a fix. To take one that *won't be fixed* out of the counts, [accept its risk](#accepting-a-risk).
+- It's about one source package in one Ubuntu release. In the list, *status differs* means that the findings of a vulnerability don't all have the same one; open it to see each. One with a fix on only some of its minions has no status in the list; open it to see those of the others.
+- The lookup starts once the report is there, and the first one can take minutes with an Ubuntu kernel's thousands of CVEs. The page says how far it is and fills in when it's done. A status is kept for 12 hours, then asked for again with the next report.
+- When some can't be read, the page says how many and why, and the server tries again with its next report. Until then, a status that was known stays, with its date (*as of …*) once it's older than 12 hours. That's also so when the address has none of the files it's asked for, as when `UBUNTU_VEX_URL` is wrong: only when it has others does a missing file mean that Ubuntu has nothing about a CVE.
+
+The statuses are from [Canonical's Ubuntu security notices](https://github.com/canonical/ubuntu-security-notices), licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `UBUNTU_VEX_URL=off` turns them off.
 
 ### Kernels
 
@@ -83,7 +108,7 @@ An accepted vulnerability drops out of the counts, the Minions column, the CSV e
 
 ### Things to know
 
-- Debian and Ubuntu track many CVEs that they decided not to fix in a stable release, or haven't yet; those show *no fix yet*. **Fix available** narrows the list to what an upgrade solves, and **No fix yet** to what waits for the distribution. That includes the vulnerabilities of a running kernel whose series is no longer updated, where only moving to a newer one helps; a fix for another installed kernel doesn't make them fixable.
+- Debian and Ubuntu track many CVEs that they decided not to fix in a stable release, or haven't yet; those show *no fix yet*, on Ubuntu with [which of the two it is](#ubuntus-own-status) as far as Ubuntu says. **Fix available** narrows the list to what an upgrade solves, and **No fix yet** to what waits for the distribution. That includes the vulnerabilities of a running kernel whose series is no longer updated, where only moving to a newer one helps; a fix for another installed kernel doesn't make them fixable.
 - A kernel upgrade only helps once the minion rebooted into it. The report follows the running kernel, as of the last scan (see [Kernels](#kernels)).
 - OSV.dev has no records for some kernels, so a minion that runs one doesn't have its kernel's vulnerabilities in the list, which doesn't mean that there are none. The line above the minion's findings says so. On Ubuntu that's the case for some newer kernels, for example `linux-hwe-7.3` on 26.04. Others are only tracked in part, for example `linux-nvidia-6.14`, so the list may have only some of their vulnerabilities.
 - On Debian, the kernel image comes from a source package of its own, such as `linux-signed-amd64`, which has no records. The kernel is checked when `linux-libc-dev` or kernel headers of the same version are installed. A kernel from backports or a later release isn't, even then: OSV.dev compares its version with the fixes of the installed release, so only the vulnerabilities without a fix there are listed. The same goes for Ubuntu's mainline builds.
@@ -94,3 +119,5 @@ An accepted vulnerability drops out of the counts, the Minions column, the CSV e
 ## Network access
 
 The server calls `https://api.osv.dev` (no account or key). Behind a proxy, set `HTTPS_PROXY` together with `NODE_USE_ENV_PROXY=1` (Node only reads proxy variables then), and list salt-api and your identity provider in `NO_PROXY` if they're reached directly. `OSV_API_URL` points it at another server with the same API. When OSV.dev can't be reached, the page says so and shows what was cached.
+
+With Ubuntu minions, it also calls `https://raw.githubusercontent.com` for [Ubuntu's own status](#ubuntus-own-status), one file for each CVE without a fix. Only the CVE's number is in the address. The first time, that's about 150 MB for all the CVEs of an Ubuntu kernel; after that, only files that changed are downloaded again. `UBUNTU_VEX_URL` points it at a copy of the files (the server doesn't start when the address has a user name or password in it), and `off` turns the lookup off: nothing is asked for, and no status is shown. If a firewall blocks the address, the report is complete without the statuses; the server stops after 8 failed requests in a row, when a hundred have no file and none has one, or at once when it's told that it asks too often, and tries again with its next report.

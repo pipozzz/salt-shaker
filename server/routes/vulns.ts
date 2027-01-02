@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { findingsCsv, type FindingRow } from '../../src/lib/export'
 import { actionable, findingFix, FIXES, kernelOfAll, type KernelUse } from '../../src/lib/kernel'
+import { ubuntuOfAll, type UbuntuStatus } from '../../src/lib/ubuntu'
 import type { AuditRow, Env, SessionUser } from '../types'
 import { sees, type Visible } from '../visible'
 import { DEADLINE_WARNING_MS, findingTotals, SEVERITIES, severityCounts, type Acceptance, type Finding, type MinionVulns, type VulnInfo, type VulnReport, type VulnService } from '../vulns'
@@ -14,7 +15,7 @@ function minionFields({ findings, ...m }: MinionVulns, due: Map<string, Date>, n
   return { ...m, counts: severityCounts(findings), ...findingTotals([{ findings }]), overdue: ids('overdue'), dueSoon: ids('soon') }
 }
 const acceptanceFields = (a: Acceptance) => ({ note: a.note, acceptedBy: a.acceptedBy, acceptedAt: a.acceptedAt, expiresAt: a.expiresAt })
-const findingFields = (f: Finding, dueAt: Date | null = null) => ({ ...vulnFields(f.vuln), package: f.package, version: f.version, binaries: f.binaries, fixed: f.fixed, kernel: f.kernel, dueAt })
+const findingFields = (f: Finding, dueAt: Date | null = null) => ({ ...vulnFields(f.vuln), package: f.package, version: f.version, binaries: f.binaries, fixed: f.fixed, kernel: f.kernel, ubuntu: f.ubuntu, ubuntuAsOf: f.ubuntuAsOf, dueAt })
 /** The fix deadline of a vulnerability on a minion as one of its findings has it: none in a kernel that isn't running. */
 const dueOf = (due: Map<string, Date>, f: Finding, minion: string) => (f.kernel === 'not-running' ? undefined : due.get(`${f.vuln.id}|${minion}`))
 /** soon: due within this long; the page and the notifications agree */
@@ -52,6 +53,8 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
     builtAt: report.report?.builtAt ?? null,
     error: report.report?.error ?? null,
     unchecked: report.report?.unchecked ?? 0,
+    /** the lookup of Ubuntu's own statuses, which the report doesn't wait for; null when it's turned off */
+    ubuntu: report.report?.ubuntu ? { ...report.report.ubuntu, progress: report.report.ubuntu.lookingUp ? vulns.ubuntuProgress : null } : null,
     /** days to fix in, by severity; empty when fix deadlines are off */
     deadlines: vulns.fixDeadlines,
   })
@@ -67,13 +70,14 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
     const now = vulns.clock()
     const minionRows = () => minions.map((m) => minionFields(m, due, now)).sort((a, b) => a.minion.localeCompare(b.minion))
     if (c.req.query('only') === 'minions') return c.json({ ...status(got), minions: minionRows(), vulns: [] })
-    const byId = new Map<string, { vuln: VulnInfo; packages: Set<string>; kernels: Set<KernelUse | null>; minions: Set<string>; fixable: Set<string>; overdue: Set<string>; dueAt: Date | null }>()
+    const byId = new Map<string, { vuln: VulnInfo; packages: Set<string>; kernels: Set<KernelUse | null>; minions: Set<string>; fixable: Set<string>; findings: Finding[]; overdue: Set<string>; dueAt: Date | null }>()
     for (const m of minions) {
       for (const f of m.findings) {
-        const e = byId.get(f.vuln.id) ?? { vuln: f.vuln, packages: new Set(), kernels: new Set(), minions: new Set(), fixable: new Set(), overdue: new Set(), dueAt: null }
+        const e = byId.get(f.vuln.id) ?? { vuln: f.vuln, packages: new Set(), kernels: new Set(), minions: new Set(), fixable: new Set(), findings: [], overdue: new Set(), dueAt: null }
         e.packages.add(f.package)
         e.kernels.add(f.kernel)
         e.minions.add(m.minion)
+        e.findings.push(f)
         if (actionable(f)) e.fixable.add(m.minion)
         const d = due.get(`${f.vuln.id}|${m.minion}`)
         if (d && (!e.dueAt || d < e.dueAt)) e.dueAt = d
@@ -81,10 +85,10 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
         byId.set(f.vuln.id, e)
       }
     }
-    // kernel: what can be said of all its findings; dueAt: the earliest fix deadline among its minions;
+    // kernel and ubuntu: what can be said of all its findings; dueAt: the earliest fix deadline among its minions;
     // overdue: on how many it has passed
     const list = [...byId.values()]
-      .map((e) => ({ ...vulnFields(e.vuln), packages: [...e.packages].sort(), kernel: kernelOfAll(e.kernels), minions: e.minions.size, fixable: e.fixable.size, dueAt: e.dueAt, overdue: e.overdue.size }))
+      .map((e) => ({ ...vulnFields(e.vuln), packages: [...e.packages].sort(), kernel: kernelOfAll(e.kernels), minions: e.minions.size, fixable: e.fixable.size, ...ubuntuOfAll(e.findings), dueAt: e.dueAt, overdue: e.overdue.size }))
       .sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.minions - a.minions || (b.score ?? 0) - (a.score ?? 0) || a.id.localeCompare(b.id))
     // the accepted ones, with where they're still found
     const found = new Map<string, { vuln: VulnInfo; minions: Set<string>; packages: Set<string> }>()
@@ -242,12 +246,12 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
     let vuln: VulnInfo | null = null
     // an accepted vulnerability has no deadline: the filtered report leaves it out
     const due = await vulns.dueDates(got.report)
-    const affected: Array<{ minion: string; package: string; version: string; binaries: string[]; fixed: string | null; kernel: KernelUse | null; dueAt: Date | null }> = []
+    const affected: Array<{ minion: string; package: string; version: string; binaries: string[]; fixed: string | null; kernel: KernelUse | null; ubuntu: UbuntuStatus | null; ubuntuAsOf: Date | null; dueAt: Date | null }> = []
     for (const m of got.all?.minions ?? []) {
       for (const f of m.findings) {
         if (f.vuln.id !== id) continue
         vuln = f.vuln
-        affected.push({ minion: m.minion, package: f.package, version: f.version, binaries: f.binaries, fixed: f.fixed, kernel: f.kernel, dueAt: dueOf(due, f, m.minion) ?? null })
+        affected.push({ minion: m.minion, package: f.package, version: f.version, binaries: f.binaries, fixed: f.fixed, kernel: f.kernel, ubuntu: f.ubuntu, ubuntuAsOf: f.ubuntuAsOf, dueAt: dueOf(due, f, m.minion) ?? null })
       }
     }
     if (!vuln) return c.json({ error: 'Not found on any minion' }, 404)

@@ -11,6 +11,7 @@ description: Sessions, passwords, reporting vulnerabilities and the license.
 - Webhook URLs for notifications are stored on the server and shown masked.
 - Pre-seeded enrollment shows a minion's private key once. Copy it over a trusted channel.
 - The vulnerability check sends OSV.dev the names and versions of installed packages, with the distribution, and nothing else: no host names, IPs, minion IDs or running kernel. `OSV_API_URL` points it at a mirror instead.
+- With Ubuntu minions, the server also reads Canonical's files about the CVEs without a fix from GitHub (`raw.githubusercontent.com`). Only the CVE numbers are in the addresses: no package names, versions, host names or minion IDs. Together they can still hint at what is installed. `UBUNTU_VEX_URL` points it at a copy instead, and `off` turns it off.
 - The Query page runs only a single `SELECT`, through `cmd.run`, so it's audited and needs the same permission. osquery can read sensitive tables (e.g. `shadow`), which is why viewers can't run queries.
 - **Install osquery** makes the minions download the osquery package and its signing key from `pkg.osquery.io` over HTTPS; apt or dnf checks the package against that key.
 

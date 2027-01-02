@@ -4,7 +4,7 @@ import { CalendarClock, ChevronRight, Download, ExternalLink, Play, PowerOff, Re
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { demoVulns } from '../api/demo-vulns'
-import { vulns as serverVulns, type FindingTotals, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnSummary } from '../api/server'
+import { vulns as serverVulns, type FindingTotals, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnStatus, type VulnSummary } from '../api/server'
 import type { TargetType } from '../api/types'
 import { TargetField } from '../components/TargetField'
 import { VulnTrend } from '../components/VulnTrend'
@@ -16,6 +16,7 @@ import { download, findingsCsv } from '../lib/export'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../lib/inventory'
 import { actionable, findingFix, FIXES, KERNEL_LABEL, uncheckedKernel, vulnFix, type Fix, type KernelState, type KernelUse } from '../lib/kernel'
 import { useCan, useSession } from '../lib/session'
+import { UBUNTU_LABEL, type UbuntuStatus } from '../lib/ubuntu'
 import { useJob } from '../lib/useJob'
 
 const SEVERITY: Record<Severity, { tone: Tone; label: string }> = {
@@ -98,6 +99,88 @@ function RunningKernel({ of: { kernel, ...state } }: { of: KernelState & Pick<Vu
   )
 }
 
+/**
+ * "no fix yet", and on Ubuntu why, as far as Ubuntu itself says: whether one is on its way or not coming.
+ * A status that couldn't be read again for too long says from when it is.
+ */
+function NoFix({ of: { ubuntu, ubuntuAsOf } }: { of: { ubuntu: UbuntuStatus | 'differs' | null; ubuntuAsOf: string | null } }) {
+  // none for other distributions, when it's turned off, and from a server that is still on the version before
+  if (!ubuntu) return <>no fix yet</>
+  const { label, title } = UBUNTU_LABEL[ubuntu]
+  return (
+    <>
+      <span className="whitespace-nowrap">no fix yet ·</span>
+      {/* where the two may break, also in a cell that doesn't wrap */}
+      <span className="whitespace-normal"> </span>
+      <span className="whitespace-nowrap" title={title}>
+        {label}
+        {ubuntuAsOf && ` (as of ${new Date(ubuntuAsOf).toLocaleDateString()})`}
+      </span>
+    </>
+  )
+}
+
+/** That Ubuntu's statuses are still being looked up, or that some couldn't be read: until then they aren't known. */
+function UbuntuLookup({ of }: { of: VulnStatus['ubuntu'] | undefined }) {
+  if (!of || !(of.lookingUp || of.failed || of.error)) return null
+  return (
+    <p className="text-xs text-zinc-500 dark:text-zinc-400" data-testid="ubuntu-lookup">
+      {of.lookingUp
+        ? `Looking up Ubuntu's own status of what has no fix yet…${of.progress?.total ? ` ${of.progress.done.toLocaleString()}/${of.progress.total.toLocaleString()} CVEs.` : ''} Until then it's unknown, or as it was last read.`
+        : `Ubuntu's own status of ${of.failed ? of.failed.toLocaleString() : 'some'} ${of.failed === 1 ? 'CVE' : 'CVEs'} couldn't be read${of.error ? ` (${of.error})` : ''}, so it's unknown, or as it was last read. The server tries again with its next report.`}
+    </p>
+  )
+}
+
+/** Where Ubuntu's statuses are from, which their licence asks for, below a list that has any. */
+function UbuntuCredit({ className }: { className?: string }) {
+  const link = 'text-accent-700 underline underline-offset-2 hover:text-accent-800 dark:text-accent-400 dark:hover:text-accent-100'
+  return (
+    <p className={clsx('text-xs text-zinc-500 dark:text-zinc-400', className)} data-testid="ubuntu-credit">
+      Ubuntu's status is from{' '}
+      <a href="https://github.com/canonical/ubuntu-security-notices" target="_blank" rel="noreferrer" className={link}>
+        Canonical's security notices
+      </a>
+      ,{' '}
+      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer" className={link}>
+        CC BY-SA 4.0
+      </a>
+      .
+    </p>
+  )
+}
+
+/** how often to ask again while only Ubuntu's statuses are missing: they can take minutes */
+const STATUS_POLL_MS = 5000
+
+/**
+ * What the server has on one vulnerability or minion, or the whole report, asked again until Ubuntu's
+ * statuses are in it. When it doesn't answer one of those, what's there stays and it's asked again:
+ * somebody may be reading it, or writing why they accept a risk.
+ */
+function useStatuses<T extends VulnStatus | null>(load: () => Promise<T>, deps: unknown[]) {
+  const part = useAsync(load, deps)
+  const { data, error, setData } = part
+  const [missed, setMissed] = useState(0)
+  useEffect(() => {
+    if (error || !data?.ubuntu?.lookingUp) return
+    let left = false
+    const t = setTimeout(() => {
+      load().then(
+        (next) => !left && setData(next),
+        () => !left && setMissed((n) => n + 1),
+      )
+    }, STATUS_POLL_MS)
+    return () => {
+      left = true
+      clearTimeout(t)
+    }
+    // load changes with each render, and what it loads with these
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, error, missed, ...deps])
+  return part
+}
+
 /** "3 critical · 12 high", worst first; the rest go in the tooltip. */
 export function CountsBadges({ of: { counts, ...state } }: { of: KernelState & Pick<VulnMinion, 'counts'> }) {
   const shown = LEVELS.filter((l) => counts[l] > 0)
@@ -116,10 +199,10 @@ export function CountsBadges({ of: { counts, ...state } }: { of: KernelState & P
 }
 
 /** "2,964 CVEs in 5,668 package findings", whatever the filters; for the whole report also what a finding is. Nothing when there are none. */
-function TotalsLine({ of: { cves, findings }, minion, className }: { of: FindingTotals; minion?: boolean; className?: string }) {
+function TotalsLine({ of: { cves, findings }, minion }: { of: FindingTotals; minion?: boolean }) {
   if (!findings) return null
   return (
-    <p className={clsx('text-xs text-zinc-500 dark:text-zinc-400', className)} data-testid="finding-totals">
+    <p className="text-xs text-zinc-500 dark:text-zinc-400" data-testid="finding-totals">
       {minion ? 'On this minion' : 'In the whole report, whatever the filters'}:{' '}
       <span className="font-medium text-zinc-700 dark:text-zinc-300">
         {cves.toLocaleString()} {cves === 1 ? 'CVE' : 'CVEs'} in {findings.toLocaleString()} package {findings === 1 ? 'finding' : 'findings'}
@@ -261,7 +344,7 @@ export function VulnerabilitiesPage() {
   const [reloads, setReloads] = useState(0)
   // a finished scan brings new inventories
   const scanDone = !!scan.run?.done
-  const report = useAsync(() => vulns.report(), [vulns, reloads, scanDone])
+  const report = useStatuses(() => vulns.report(), [vulns, reloads, scanDone])
   const trend = useAsync(() => vulns.trend(90).catch(() => ({ days: [] })), [vulns, reloads, scanDone])
   const data = report.data
   // the server keeps building in the background; ask again until it's done
@@ -457,8 +540,11 @@ export function VulnerabilitiesPage() {
             )}
             <Stat label="Minions affected" value={`${affected}/${scanned.length}`} icon={<Server />} tone="zinc" hint={data.minions.length > scanned.length ? `${data.minions.length - scanned.length} not covered` : undefined} />
           </div>
-          {/* a server that is still on the version before sends no totals */}
-          {data.totals && <TotalsLine of={data.totals} className="-mt-3 mb-6" />}
+          <div className="-mt-3 mb-6 space-y-1">
+            {/* a server that is still on the version before sends no totals */}
+            {data.totals && <TotalsLine of={data.totals} />}
+            <UbuntuLookup of={data.ubuntu} />
+          </div>
 
           {(trend.data?.days.length ?? 0) >= 2 && (
             <Card className="mb-6">
@@ -540,6 +626,7 @@ export function VulnerabilitiesPage() {
             )}
           </Card>
           {data.builtAt && <p className="mt-3 text-xs text-zinc-500 dark:text-zinc-400">Checked against OSV.dev {relTime(new Date(data.builtAt))}.</p>}
+          {all.some((v) => v.ubuntu) && <UbuntuCredit className="mt-1" />}
           {data.deadlines && (
             <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400" data-testid="fix-deadlines">
               {deadlines.length > 0 ? (
@@ -636,7 +723,7 @@ function VulnRow({ v, deadlines, open, onToggle, canUpgrade, ...accept }: { v: V
         <td className="hidden max-w-md px-3 py-2.5 text-xs text-zinc-600 lg:table-cell dark:text-zinc-400">{v.summary}</td>
         <td className={clsx('px-3 py-2.5 whitespace-nowrap', !deadlines && 'pr-4')}>
           <Badge>{v.minions}</Badge>
-          <span className="ml-1.5 text-xs text-zinc-500 dark:text-zinc-400">{v.fixable === v.minions ? 'fix available' : v.fixable ? `${v.fixable} with a fix` : vulnFix(v) === 'inactive' ? 'not counted as fixable' : 'no fix yet'}</span>
+          <span className="ml-1.5 text-xs text-zinc-500 dark:text-zinc-400">{v.fixable === v.minions ? 'fix available' : v.fixable ? `${v.fixable} with a fix` : vulnFix(v) === 'inactive' ? 'not counted as fixable' : <NoFix of={v} />}</span>
         </td>
         {deadlines && (
           <td className="px-3 py-2.5 pr-4 text-xs">
@@ -658,7 +745,7 @@ function VulnRow({ v, deadlines, open, onToggle, canUpgrade, ...accept }: { v: V
 
 function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpgrade: boolean } & AcceptProps) {
   const vulns = useVulnApi()
-  const { data, error } = useAsync(() => vulns.byId(id), [vulns, id])
+  const { data, error } = useStatuses(() => vulns.byId(id), [vulns, id])
   const [accepting, setAccepting] = useState(false)
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
@@ -688,7 +775,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
                 {m.package} {m.version}
                 <KernelBadge kernel={m.kernel} className="ml-1.5" />
               </td>
-              <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{m.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+              <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{m.fixed ?? <span className="font-sans text-zinc-500"><NoFix of={m} /></span>}</td>
               {anyDue && (
                 <td className="py-1">
                   <DueLabel at={m.dueAt} />
@@ -997,7 +1084,7 @@ function MinionRow({ m, open, onToggle }: { m: VulnMinion; open: boolean; onTogg
 /** The Vulnerabilities tab of a minion's page. */
 export function MinionVulnerabilities({ id }: { id: string }) {
   const vulns = useVulnApi()
-  const { data, error } = useAsync(() => vulns.minion(id).catch((e: Error) => (/no inventory/i.test(e.message) ? null : Promise.reject(e))), [vulns, id])
+  const { data, error } = useStatuses(() => vulns.minion(id).catch((e: Error) => (/no inventory/i.test(e.message) ? null : Promise.reject(e))), [vulns, id])
   if (error) return <div className="p-4"><ErrorBox error={error} /></div>
   if (data === undefined) return <Spinner />
   if (data === null)
@@ -1028,14 +1115,16 @@ export function MinionVulnerabilities({ id }: { id: string }) {
       </div>
       <TotalsLine of={m} minion />
       {!m.error && <RunningKernel of={m} />}
+      {data.findings.some((f) => f.ubuntu) && <UbuntuLookup of={data.ubuntu} />}
       {!m.error && <FindingsTable findings={data.findings} />}
+      {data.findings.some((f) => f.ubuntu) && <UbuntuCredit />}
     </div>
   )
 }
 
 function Findings({ minion }: { minion: string }) {
   const vulns = useVulnApi()
-  const { data, error } = useAsync(() => vulns.minion(minion), [vulns, minion])
+  const { data, error } = useStatuses(() => vulns.minion(minion), [vulns, minion])
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
   return (
@@ -1074,7 +1163,7 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
               {f.package} {f.version}
               <KernelBadge kernel={f.kernel} className="ml-1.5" />
             </td>
-            <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{f.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
+            <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{f.fixed ?? <span className="font-sans text-zinc-500"><NoFix of={f} /></span>}</td>
             {anyDue && (
               <td className="py-1">
                 <DueLabel at={f.dueAt} />

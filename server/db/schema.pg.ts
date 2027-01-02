@@ -235,6 +235,19 @@ export const osvVuln = pgTable('osv_vuln', {
   fetchedAt: timestamp('fetched_at', { withTimezone: true }).notNull(),
 })
 
+export const ubuntuStatus = pgTable(
+  'ubuntu_status',
+  {
+    cve: text('cve').notNull(),
+    release: text('release').notNull(),
+    package: text('package').notNull(),
+    status: text('status').notNull(),
+    etag: text('etag'),
+    fetchedAt: timestamp('fetched_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.cve, t.release, t.package] })],
+)
+
 /** Vulnerabilities the team accepted the risk of: left out of counts, alerts and Patches until they expire. */
 export const vulnAcceptance = pgTable('vuln_acceptance', {
   vulnId: text('vuln_id').primaryKey(),
@@ -268,6 +281,7 @@ export const vulnFix = pgTable(
 export const vulnReport = pgTable('vuln_report', {
   id: text('id').primaryKey(),
   key: text('key').notNull(),
+  /** later than the report's own once Ubuntu's statuses are in it, so the instances that only show it see that it's another one */
   builtAt: timestamp('built_at', { withTimezone: true }).notNull(),
   data: text('data').notNull(),
 })

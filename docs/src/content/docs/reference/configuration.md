@@ -36,6 +36,7 @@ The server is configured with environment variables.
 | `FALCO_MIN_PRIORITY` | `notice` | [Falco](/salt-shaker/guide/integrity/#falco) alerts below this priority are dropped |
 | `FALCO_NOTIFY_PRIORITY` | `warning` | Falco alerts at or above this priority send the *Falco alerts* notification |
 | `OSV_API_URL` | `https://api.osv.dev` | where the [vulnerability check](/salt-shaker/guide/vulnerabilities/) asks about packages; another server with the OSV API works too |
+| `UBUNTU_VEX_URL` | `https://raw.githubusercontent.com/canonical/ubuntu-security-notices/main/vex/cve` | where the server reads [Ubuntu's own status](/salt-shaker/guide/vulnerabilities/#ubuntus-own-status) of CVEs without a fix, as `<year>/<CVE>.json`; an `http(s)` address of a copy works too, without a user name or password in it, and `off` asks for none and shows none |
 | `METRICS_TOKEN` | off | bearer token for the Prometheus endpoint `/metrics`, see [Monitoring](/salt-shaker/deploy/monitoring/) |
 | `STATIC_DIR` | `./dist` | where the built UI is served from |
 

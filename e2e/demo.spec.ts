@@ -371,6 +371,104 @@ test('kernels that are not running are labelled, counted and exported apart from
   ])
 })
 
+test("what has no fix yet says why on Ubuntu, in Ubuntu's own words", async ({ page }) => {
+  await openDemo(page, '/vulnerabilities')
+  const row = (id: string) => page.getByRole('row', { name: new RegExp(id) })
+  await expect(row('DEMO-2026-0211')).toContainText('no fix yet · fix on its way')
+  await expect(row('DEMO-2026-0211').getByText('fix on its way')).toHaveAttribute('title', /^Ubuntu's status: pending\./)
+  // nothing where an upgrade fixes it, or for another distribution
+  await expect(row('DEMO-2026-0101')).toContainText('fix available')
+  await expect(row('DEMO-2026-0101')).not.toContainText('no fix yet')
+  await expect(row('DEMO-2025-0977')).toContainText('no fix yet')
+  await expect(row('DEMO-2025-0977')).not.toContainText('no fix yet ·')
+
+  // one for each release, and none on the Debian minions
+  await expect(row('DEMO-2025-0912')).toContainText('no fix yet · status differs')
+  await page.getByRole('button', { name: 'Show minions with DEMO-2025-0912' }).click()
+  await expect(page.getByRole('row', { name: /^web-01 tar/ })).toContainText('no fix yet · deferred')
+  await expect(page.getByRole('row', { name: /^worker-01 tar/ })).toContainText("no fix yet · won't be fixed")
+  await expect(page.getByRole('row', { name: /^db-01 tar/ })).toHaveText(/no fix yet$/)
+  // where they're from, as their licence asks
+  const credit = page.getByTestId('ubuntu-credit')
+  await expect(credit).toHaveText("Ubuntu's status is from Canonical's security notices, CC BY-SA 4.0.")
+  await expect(credit.getByRole('link', { name: "Canonical's security notices" })).toHaveAttribute('href', 'https://github.com/canonical/ubuntu-security-notices')
+  // it changes no count
+  await page.getByLabel('Fix availability').selectOption('No fix yet')
+  await expect(page.getByRole('button', { name: /minions with DEMO-/ })).toHaveCount(3)
+
+  // the same on a minion's own page, next to the label of its kernel
+  await openDemo(page, '/minions/worker-01?tab=vulns')
+  const kernel = page.getByRole('row', { name: /DEMO-2026-0211/ })
+  await expect(kernel).toContainText('not a kernel')
+  await expect(kernel).toContainText('no fix yet · fix on its way')
+  await expect(page.getByRole('row', { name: /DEMO-2026-0203/ })).toContainText('no fix yet · needs fixing')
+  await expect(page.getByTestId('ubuntu-credit')).toBeVisible()
+  await openDemo(page, '/minions/mon-01?tab=vulns')
+  await expect(page.getByTestId('finding-totals')).toBeVisible()
+  await expect(page.getByTestId('ubuntu-credit')).toHaveCount(0)
+})
+
+test("a server that doesn't answer once leaves the page as it is while Ubuntu's statuses are looked up", async ({ page }) => {
+  const vuln = { id: 'UBUNTU-CVE-2026-10001', cves: ['CVE-2026-10001'], severity: 'high', score: 7.5, summary: 'A flaw in the kernel' }
+  const finding = () => ({ package: 'linux', version: '7.0.0-56.56', binaries: [], fixed: null, kernel: 'running', ubuntu: down === null ? 'pending' : 'unknown', ubuntuAsOf: null, dueAt: null })
+  const counts = { critical: 0, high: 1, medium: 0, low: 0, unknown: 0, fixable: 0, inactive: 0 }
+  const minion = { minion: 'web-01', jid: '1', scannedAt: '2026-11-01T09:00:00Z', os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', kernel: '7.0.0-56-generic', kernelInstalled: true, kernelChecked: true, packages: 1, error: null, counts, cves: 1, findings: 1, overdue: [], dueSoon: [] }
+  // null once the lookup is done
+  let down: boolean | null = false
+  const asked = { list: 0, one: 0 }
+  const status = () => ({ updating: false, progress: null, builtAt: '2026-11-01T10:00:00Z', error: null, unchecked: 0, ubuntu: { lookingUp: down !== null, progress: null, failed: 0, error: null }, deadlines: {} })
+  const answers: Record<string, () => object> = {
+    '/api/config': () => ({ mode: 'server', setupRequired: false, sso: null, passwordLogin: 'all' }),
+    '/api/me': () => ({ user: { id: 'u', name: 'ann', username: 'ann', role: 'admin' }, perms: ['.*', '@wheel', '@runner'], expiresAt: null }),
+    '/api/vulns': () => ({ ...status(), totals: { cves: 1, findings: 1 }, minions: [minion], vulns: [{ ...vuln, ...finding(), packages: ['linux'], minions: 1, fixable: 0, overdue: 0 }], accepted: [] }),
+    '/api/vulns/trend': () => ({ days: [] }),
+    '/api/vulns/scheduled': () => ({ scheduled: true }),
+    [`/api/vulns/by-id/${vuln.id}`]: () => ({ ...status(), vuln, minions: [{ minion: 'web-01', ...finding() }], acceptance: null }),
+  }
+  await page.route(/\/api\//, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/vulns') asked.list++
+    if (path.startsWith('/api/vulns/by-id/')) asked.one++
+    if (down && path.startsWith('/api/vulns')) return route.fulfill({ status: 502, json: { error: 'Bad gateway' } })
+    return answers[path] ? route.fulfill({ json: answers[path]() }) : route.fulfill({ status: 404, json: {} })
+  })
+  await page.clock.install()
+  await page.goto('/vulnerabilities')
+  await expect(page.getByTestId('ubuntu-lookup')).toContainText("Looking up Ubuntu's own status")
+  await page.getByRole('button', { name: `Show minions with ${vuln.id}` }).click()
+  await page.getByRole('button', { name: 'Accept risk…' }).click()
+  const note = page.getByPlaceholder(/The service isn't exposed/)
+  await note.fill('half a note')
+
+  /** the next time the page asks for both, and has its answers */
+  const poll = async () => {
+    const [list, one] = [asked.list, asked.one]
+    await expect(async () => {
+      await page.clock.runFor(1000)
+      expect(asked.list).toBeGreaterThan(list)
+      expect(asked.one).toBeGreaterThan(one)
+    }).toPass()
+    await page.clock.runFor(100)
+  }
+  await poll()
+  await expect(note).toHaveValue('half a note')
+  down = true
+  for (let i = 0; i < 2; i++) {
+    await poll()
+    await expect(note).toHaveValue('half a note')
+    await expect(page.getByText('Bad gateway')).toHaveCount(0)
+  }
+  // and it has them once the server is back
+  down = null
+  await poll()
+  await expect(note).toHaveValue('half a note')
+  await expect(page.getByText('fix on its way')).toHaveCount(2)
+  await expect(page.getByTestId('ubuntu-lookup')).toHaveCount(0)
+  const { list, one } = asked
+  await page.clock.runFor(20_000)
+  expect(asked).toEqual({ list, one })
+})
+
 test('a minion with two kernels lists the same vulnerability once for each, and says which one runs', async ({ page }) => {
   await openDemo(page, '/vulnerabilities?view=minions&q=web-01')
   await page.getByRole('button', { name: 'Show vulnerabilities on web-01' }).click()

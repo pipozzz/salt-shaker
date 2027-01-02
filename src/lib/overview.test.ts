@@ -5,7 +5,7 @@ import { overview, type OverviewInput } from './overview'
 const NOW = Date.UTC(2026, 10, 11, 12)
 const ago = (hours: number) => new Date(NOW - hours * 3600_000).toISOString()
 const counts = (c: Partial<VulnMinion['counts']> = {}) => ({ critical: 0, high: 0, medium: 0, low: 0, unknown: 0, fixable: 0, inactive: 0, ...c })
-const vuln = (id: string, severity: VulnSummary['severity'], fixable: number, packages = ['openssl'], due: Partial<Pick<VulnSummary, 'dueAt' | 'overdue'>> = {}): VulnSummary => ({ id, cves: [], severity, score: null, summary: '', packages, kernel: null, minions: fixable || 1, fixable, dueAt: null, overdue: 0, ...due })
+const vuln = (id: string, severity: VulnSummary['severity'], fixable: number, packages = ['openssl'], due: Partial<Pick<VulnSummary, 'dueAt' | 'overdue'>> = {}): VulnSummary => ({ id, cves: [], severity, score: null, summary: '', packages, kernel: null, minions: fixable || 1, fixable, ubuntu: null, ubuntuAsOf: null, dueAt: null, overdue: 0, ...due })
 const job = (fun: string, hoursAgo: number, failed = 1): HistoryJob => ({ jid: `j${hoursAgo}`, fun, args: null, target: 'web-*', targetType: 'glob', saltUser: null, shakerUser: 'ann', minions: null, dryRun: false, startedAt: ago(hoursAgo), returned: 2, failed })
 
 const base: OverviewInput = {

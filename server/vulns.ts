@@ -2,8 +2,10 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, like, sql } from 'drizz
 import { INVENTORY_MARKER } from '../src/lib/inventory'
 import { actionable, type KernelUse } from '../src/lib/kernel'
 import { compareVersions } from '../src/lib/pkgversion'
+import type { UbuntuStatus } from '../src/lib/ubuntu'
 import type { Db, Schema } from './db'
 import { kernelsOf, runningKernel } from './kernel'
+import { codenameOf, cveOf, ubuntuStatus, UbuntuVexError, type UbuntuVexClient } from './ubuntu-status'
 import { sees, type Visible } from './visible'
 
 /*
@@ -178,7 +180,7 @@ export interface OsvQuery {
   version: string
 }
 
-type Fetch = (url: string, init?: RequestInit) => Promise<Response>
+export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
 /** The bits of the OSV.dev API we use. */
 export class OsvClient {
@@ -236,6 +238,10 @@ export interface Finding {
    * another one it's about this vulnerability: `unmatched` when the running kernel may have it too.
    */
   kernel: KernelUse | null
+  /** what Ubuntu itself says about a finding without a fix on one of its releases; null for every other, and when that's turned off */
+  ubuntu: UbuntuStatus | null
+  /** when that was read, if it's older than it should be because it couldn't be read again yet */
+  ubuntuAsOf: Date | null
 }
 
 export interface MinionVulns {
@@ -351,7 +357,23 @@ export interface VulnReport {
   error: string | null
   /** package versions OSV.dev was never asked about (it couldn't be reached) */
   unchecked: number
+  /** the lookup of Ubuntu's own statuses; null when it's turned off */
+  ubuntu: UbuntuLookup | null
 }
+
+/** How far Ubuntu's statuses are. Never in the report's `error`: without them it's as complete as with them. */
+export interface UbuntuLookup {
+  /** they're being looked up, and the report is saved once more with what comes */
+  lookingUp: boolean
+  /** CVEs whose status couldn't be read, and why; their findings keep the last one known. 0 with an error when nobody counted them */
+  failed: number
+  error: string | null
+}
+
+type UbuntuRow = Schema['ubuntuStatus']['$inferSelect']
+/** A source package in a release, for which a CVE's file has a status. */
+type UbuntuPackage = Pick<UbuntuRow, 'release' | 'package'>
+const ubuntuKey = (cve: string, { release, package: name }: UbuntuPackage) => `${cve}|${release}|${name}`
 
 /** A minion's inventory job return, without the (large) output. */
 export interface ScanRef {
@@ -451,6 +473,8 @@ export interface VulnServiceOptions {
   builds?: boolean
   /** days to fix a vulnerability in once its fix is out, by severity */
   fixDeadlines?: FixDeadlines
+  /** where Ubuntu's own statuses are read; without it they're neither looked up nor shown */
+  ubuntu?: UbuntuVexClient | null
 }
 
 /**
@@ -469,6 +493,7 @@ export class VulnService {
   private now: () => number
   private builds: boolean
   readonly fixDeadlines: FixDeadlines
+  private ubuntu: UbuntuVexClient | null
   /** parsed inventories by `jid|minion`, so a rebuild only reads new ones */
   private parsed = new Map<string, Parsed>()
 
@@ -485,6 +510,7 @@ export class VulnService {
     this.now = opts.now ?? Date.now
     this.builds = opts.builds ?? true
     this.fixDeadlines = opts.fixDeadlines ?? {}
+    this.ubuntu = opts.ubuntu ?? null
   }
 
   private watching: ReturnType<typeof setInterval> | null = null
@@ -577,16 +603,17 @@ export class VulnService {
     const [got, accepted] = await Promise.all([this.current(waitMs, stale), this.accepted()])
     if (!got.report) return { ...got, all: null, accepted }
     // the filtered report and its totals are reused until the report or the acceptances change
-    const key = `${+got.report.builtAt}|${[...accepted.keys()].sort().join(',')}`
-    if (this.view?.key !== key || this.view.source !== got.report) {
+    const key = [...accepted.keys()].sort().join(',')
+    let view = this.view
+    if (view?.key !== key || view.source !== got.report) {
       const report = withoutAccepted(got.report, accepted)
-      this.view = { key, source: got.report, report, totals: vulnTotals(report) }
+      this.view = view = { key, source: got.report, report, totals: vulnTotals(report) }
     }
     // the daily totals are written where the report is built
-    if (this.builds) await this.record(this.view.report, this.view.totals).catch((e) => console.warn('vulns: recording the daily totals failed', e))
+    if (this.builds) await this.record(view.report, view.totals).catch((e) => console.warn('vulns: recording the daily totals failed', e))
     // and so is since when each fix is out, accepted vulnerabilities included: their clock keeps running
     if (this.builds) await this.track(got.report).catch((e) => console.warn('vulns: tracking fixes failed', e))
-    return { ...got, all: got.report, report: this.view.report, accepted }
+    return { ...got, all: got.report, report: view.report, accepted }
   }
 
   private view: { key: string; source: VulnReport; report: VulnReport; totals: VulnTotals } | null = null
@@ -848,33 +875,61 @@ export class VulnService {
       const [row] = await this.db.select().from(this.schema.vulnReport).where(eq(this.schema.vulnReport.id, 'current'))
       if (!row || this.report) return
       // shown until this server has built its own, which also reads the inventories it leaves out
-      this.report = { key: `restored:${row.key}`, ...unpackReport(row.data) }
+      this.report = this.settled({ key: `restored:${row.key}`, ...unpackReport(row.data, !!this.ubuntu) })
     })().catch((e) => console.warn('vulns: reading the saved report failed', e))
     return this.restored
   }
 
-  private async save(report: VulnReport & { key: string }) {
+  private saving: Promise<unknown> = Promise.resolve()
+
+  /**
+   * One at a time: a report with its statuses is saved while the next one may be, and the newer has to
+   * stay. They're large, so each is only packed when it's its turn. `at` is the row's time, which
+   * tells the instances that only show it that there's another one.
+   */
+  private save(report: VulnReport & { key: string }, at = report.builtAt) {
     const t = this.schema.vulnReport
-    const row = { id: 'current', key: report.key, builtAt: report.builtAt, data: packReport(report) }
-    await this.db.insert(t).values(row).onConflictDoUpdate({ target: t.id, set: row })
+    const saved = this.saving.then(async () => {
+      // packing and writing it both take a while with many minions: let other requests in between
+      await yieldToLoop()
+      const row = { id: 'current', key: report.key, builtAt: at, data: packReport(report) }
+      await yieldToLoop()
+      await this.db.insert(t).values(row).onConflictDoUpdate({ target: t.id, set: row })
+    })
+    this.saving = saved.catch(() => undefined)
+    return saved
+  }
+
+  /**
+   * A saved report says that Ubuntu's statuses are being looked up until whoever looks them up saves it
+   * again. When that server stopped and didn't come back, nobody does, and the page would wait for ever.
+   */
+  private settled<T extends VulnReport>(report: T): T {
+    if (!report.ubuntu?.lookingUp || this.now() - +report.builtAt <= LOOKUP_MS) return report
+    return { ...report, ubuntu: { ...report.ubuntu, lookingUp: false, error: 'the lookup stopped before it was done' } }
   }
 
   private saved: { at: number; key: string | null } = { at: 0, key: null }
+  /** the time of the saved row that `report` is from, which is later than its own once Ubuntu's statuses are in it */
+  private savedAt: number | null = null
 
-  /** On an instance that doesn't build: the report a worker saved, read again when a newer one is there. */
+  /** On an instance that doesn't build: the report a worker saved, read again when another one is there. */
   private async reload() {
     if (this.now() - this.saved.at < SCANS_TTL_MS) return
     const t = this.schema.vulnReport
     const [head] = await this.db.select({ key: t.key, builtAt: t.builtAt }).from(t).where(eq(t.id, 'current'))
     this.saved = { at: this.now(), key: head?.key ?? null }
-    if (!head || (this.report && +this.report.builtAt === +head.builtAt)) return
+    if (!head || this.savedAt === +head.builtAt) return
     const [row] = await this.db.select().from(t).where(eq(t.id, 'current'))
-    if (row) this.report = { key: `saved:${row.key}`, ...unpackReport(row.data) }
+    if (!row) return
+    this.report = { key: `saved:${row.key}`, ...unpackReport(row.data, !!this.ubuntu) }
+    this.savedAt = +row.builtAt
   }
 
   private async current(waitMs: number, stale = false): Promise<{ report: VulnReport | null; updating: boolean }> {
     if (!this.builds) {
       const [scans] = await Promise.all([this.scans(), this.reload()])
+      if (this.report) this.report = this.settled(this.report)
       // newer inventories than the saved report covers: a worker is building the next one
       return { report: this.report, updating: scans.map((s) => `${s.minion}:${s.jid}`).sort().join(',') !== (this.saved.key ?? '') }
     }
@@ -1043,52 +1098,234 @@ export class VulnService {
           const vuln = infos.get(ref.id)
           if (!vuln) continue
           const kernel = use === 'other' ? (running!.settles(vuln) ? 'not-running' : 'unmatched') : use
-          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null, kernel })
+          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null, kernel, ubuntu: null, ubuntuAsOf: null })
         }
       }
       return { ...base, error: null, findings }
     }
 
-    const report = { key, builtAt: new Date(this.now()), minions, error, unchecked }
-    this.report = report
-    await this.save(report).catch((e) => console.warn('vulns: saving the report failed', e))
-    return report
+    const report = { key, builtAt: new Date(this.now()), minions, error, unchecked, ubuntu: null }
+    const statuses = this.ubuntu && (await this.ubuntuStatuses(report, new Map(inventories.map((i) => [i.scan.minion, i.inventory && codenameOf(i.inventory.os.version)]))))
+    this.report = statuses?.report ?? report
+    // both are made anew for this one, and would keep the one before in memory while this one is saved
+    this.view = null
+    this.tracked = null
+    await this.save(this.report).catch((e) => console.warn('vulns: saving the report failed', e))
+    // nothing waits for it: what's asked for the report gets this one, and a scheduled scan its summary
+    statuses?.lookUp()
+    return this.report
+  }
+
+  /** the lookup of Ubuntu's statuses, settled when none is running */
+  lookup: Promise<void> = Promise.resolve()
+  ubuntuProgress: { done: number; total: number } | null = null
+
+  /**
+   * Puts Ubuntu's own status on every finding without a fix, as far as it's known, and returns a
+   * way to look up the rest: what's missing, or older than an answer of OSV.dev is trusted. `releases`
+   * has each minion's codename.
+   */
+  private async ubuntuStatuses(report: VulnReport & { key: string }, releases: Map<string, string | null>) {
+    const at = this.now()
+    const isOld = (r: UbuntuRow) => at - +r.fetchedAt > this.packageTtlMs
+    /** What to ask about a finding; null when it isn't one of these, or nothing tells its release or CVE. */
+    const askFor = (m: MinionVulns, f: Finding) => {
+      const [release, cve] = [releases.get(m.minion), cveOf(f.vuln)]
+      return release && cve ? { cve, of: { release, package: f.package } } : null
+    }
+    const isUbuntu = (m: MinionVulns) => !!m.ecosystem?.startsWith('Ubuntu:')
+
+    // one file per CVE, whatever releases and packages it's in
+    const wanted = new Map<string, Map<string, UbuntuPackage>>()
+    for (const [n, m] of report.minions.entries()) {
+      if (n % 50 === 49) await yieldToLoop()
+      if (!isUbuntu(m)) continue
+      for (const f of m.findings) {
+        const ask = f.fixed ? null : askFor(m, f)
+        if (ask) wanted.set(ask.cve, (wanted.get(ask.cve) ?? new Map()).set(ubuntuKey(ask.cve, ask.of), ask.of))
+      }
+    }
+    const read = async () => {
+      const t = this.schema.ubuntuStatus
+      const rows = new Map<string, UbuntuRow>()
+      for (const c of chunks([...wanted.keys()], 500)) {
+        for (const r of await this.db.select().from(t).where(inArray(t.cve, c))) rows.set(ubuntuKey(r.cve, r), r)
+        await yieldToLoop()
+      }
+      return rows
+    }
+    const due = (rows: Map<string, UbuntuRow>) => [...wanted].flatMap(([cve, of]) => ([...of.keys()].some((k) => !rows.has(k) || isOld(rows.get(k)!)) ? [cve] : []))
+    /**
+     * Sets the statuses from these rows; what isn't there is unknown, and an old one says from when it is.
+     * On the findings themselves: a kernel alone has thousands on each minion, and a second copy of a
+     * fleet's doesn't fit in memory.
+     */
+    const setStatuses = async (minions: MinionVulns[], rows: Map<string, UbuntuRow>) => {
+      for (const [n, m] of minions.entries()) {
+        if (n % 50 === 49) await yieldToLoop()
+        if (!isUbuntu(m)) continue
+        for (const f of m.findings) {
+          if (f.fixed) continue
+          const ask = askFor(m, f)
+          const row = ask && rows.get(ubuntuKey(ask.cve, ask.of))
+          f.ubuntu = (row?.status ?? 'unknown') as UbuntuStatus
+          f.ubuntuAsOf = row && f.ubuntu !== 'unknown' && isOld(row) ? row.fetchedAt : null
+        }
+      }
+    }
+
+    const known = await read()
+    await setStatuses(report.minions, known)
+    const missing = due(known).length
+    const ubuntu: UbuntuLookup = { lookingUp: missing > 0, failed: 0, error: null }
+
+    const lookUp = async () => {
+      // null once a newer report took its place, whose lookup goes on from what this one wrote. The round
+      // only asks for it: if it held on to the report, that would stay in memory next to the newer one
+      const current = () => (this.report?.ubuntu === ubuntu ? this.report : null)
+      if (!current()) return
+      let rows: Map<string, UbuntuRow> | null = null
+      let error: string | null = null
+      try {
+        rows = await read()
+        error = await this.fetchStatuses(due(rows), wanted, rows, () => !current())
+      } catch (e) {
+        // the database, as a file that can't be read throws nothing here
+        console.warn('vulns: keeping Ubuntu’s statuses failed', e)
+        error = "the server couldn't store them"
+      }
+      this.ubuntuProgress = null
+      const report = current()
+      if (!report) return
+      if (rows) await setStatuses(report.minions, rows)
+      if (!current()) return
+      // a new object, which get() goes by, from the same check of OSV.dev; only the saved row has a later time
+      const done = { ...report, ubuntu: { lookingUp: false, failed: rows ? due(rows).length : missing, error } }
+      this.report = done
+      await this.save(done, new Date(Math.max(this.now(), +done.builtAt + 1))).catch((e) => console.warn('vulns: saving the report with Ubuntu’s statuses failed', e))
+    }
+    return {
+      report: { ...report, ubuntu },
+      /** One round at a time; the one before ends soon, as its report is no longer the latest. */
+      lookUp: () => {
+        if (missing) this.lookup = this.lookup.then(lookUp).catch((e) => console.warn('vulns: looking up Ubuntu’s statuses failed', e))
+      },
+    }
+  }
+
+  /**
+   * Reads the files of these CVEs and writes each one's statuses to the table and `rows` as it comes.
+   * Says why the first that couldn't be read couldn't, or what ended it.
+   */
+  private async fetchStatuses(cves: string[], wanted: Map<string, Map<string, UbuntuPackage>>, rows: Map<string, UbuntuRow>, over: () => boolean) {
+    const t = this.schema.ubuntuStatus
+    const ubuntu = this.ubuntu!
+    const AT_ONCE = 8
+    let error: string | null = null
+    // Many sites let the server reach OSV.dev only, and a firewall that drops the rest has each request
+    // wait for its timeout, for thousands of files. So when as many in a row fail as are sent at once,
+    // or the other side says that it's too much (429), the rest waits for the next report.
+    let failedInARow = 0
+    let refused = false
+    // The CVEs without a file, and whether the address has any. A few never have one, 12 of the 2,716 of an
+    // Ubuntu kernel. But a hundred and not one file means that they aren't there, so the rest isn't asked for.
+    const without: string[] = []
+    let found = false
+    const keep = async (now: UbuntuRow[]) => {
+      await this.db
+        .insert(t)
+        .values(now)
+        .onConflictDoUpdate({ target: [t.cve, t.release, t.package], set: { status: sql`excluded.status`, etag: sql`excluded.etag`, fetchedAt: sql`excluded.fetched_at` } })
+      for (const r of now) rows.set(ubuntuKey(r.cve, r), r)
+    }
+    const progress = { done: 0, total: cves.length }
+    this.ubuntuProgress = progress
+    await pool(cves, AT_ONCE, async (cve) => {
+      if (refused || failedInARow >= AT_ONCE || (!found && without.length >= 100) || over()) return
+      const want = [...wanted.get(cve)!]
+      const have = want.map(([k]) => rows.get(k))
+      // "unchanged" only helps when that file's status is known for every release and package wanted now
+      const etag = have.every((r) => r?.etag && r.etag === have[0]!.etag) ? have[0]!.etag : null
+      let now: UbuntuRow[] = []
+      try {
+        const got = await ubuntu.file(cve, etag)
+        failedInARow = 0
+        if (got) {
+          found = true
+          const fetchedAt = new Date(this.now())
+          now = want.map(([, of], i) => (got === 'unchanged' ? { ...have[i]!, fetchedAt } : { cve, ...of, status: ubuntuStatus(got.file, of.release, of.package), etag: got.etag, fetchedAt }))
+        } else without.push(cve)
+      } catch (e) {
+        failedInARow++
+        // it came, but something in it isn't as it should be
+        const why = e instanceof UbuntuVexError ? e.message : `${ubuntu.host} sent a file about ${cve} that the server can't read`
+        // what ended it says more than one that failed before
+        if (e instanceof UbuntuVexError && e.refused) [refused, error] = [true, why]
+        else error ??= why
+      }
+      if (now.length) await keep(now)
+      progress.done++
+      // a file is over a megabyte to parse
+      await yieldToLoop()
+    })
+    // Ubuntu has nothing about those, unless the address has none of the files: then it's a wrong one, or
+    // they moved, and that says nothing about a CVE
+    if (found) {
+      const fetchedAt = new Date(this.now())
+      const none = without.flatMap((cve) => [...wanted.get(cve)!.values()].map((of) => ({ cve, ...of, status: 'unknown', etag: null, fetchedAt })))
+      for (const c of chunks(none, 200)) {
+        await keep(c)
+        await yieldToLoop()
+      }
+    } else if (without.length) error ??= `no file found at ${ubuntu.host}`
+    return error
   }
 }
 
 const SCANS_TTL_MS = 10_000
+/** longer than a lookup of Ubuntu's statuses takes: the first one is about 150 MB for a kernel, which needs 170 kbit/s to be done by then */
+const LOOKUP_MS = 2 * 3600_000
 
-/** The report as saved in the database: each vulnerability's details once, findings refer to them. */
+/**
+ * The report as saved in the database: each vulnerability's details once, findings refer to them. One
+ * minion at a time becomes text, as the rows of all their findings take more memory than the report.
+ */
 export function packReport(report: VulnReport): string {
   const vulns: Record<string, VulnInfo> = {}
-  const minions = report.minions.map(({ findings, ...m }) => ({
-    ...m,
-    findings: findings.map((f) => {
-      vulns[f.vuln.id] = f.vuln
-      return [f.vuln.id, f.package, f.version, f.binaries, f.fixed, f.kernel] as const
-    }),
-  }))
-  return JSON.stringify({ builtAt: report.builtAt, error: report.error, unchecked: report.unchecked, vulns, minions })
+  const row = (f: Finding) => {
+    vulns[f.vuln.id] = f.vuln
+    const { vuln: { id }, package: name, version, binaries, fixed, kernel, ubuntu, ubuntuAsOf } = f
+    if (ubuntuAsOf) return [id, name, version, binaries, fixed, kernel, ubuntu, +ubuntuAsOf]
+    return ubuntu ? [id, name, version, binaries, fixed, kernel, ubuntu] : [id, name, version, binaries, fixed, kernel]
+  }
+  let text = '{"minions":['
+  for (const [n, { findings, ...m }] of report.minions.entries()) text += (n ? ',' : '') + JSON.stringify({ ...m, findings: findings.map(row) })
+  const { builtAt, error, unchecked, ubuntu } = report
+  return `${text}],${JSON.stringify({ builtAt, error, unchecked, ubuntu, vulns }).slice(1)}`
 }
 
-export function unpackReport(data: string): VulnReport {
-  // what was saved before kernels were told apart has nothing about them
+/** The saved report; without `statuses` it leaves out Ubuntu's, which the instance that saved it looked up. */
+export function unpackReport(data: string, statuses = true): VulnReport {
+  // what was saved before kernels were told apart has nothing about them, nor before there were statuses about those
   type Kernels = Partial<Pick<MinionVulns, 'kernel' | 'kernelInstalled' | 'kernelChecked'>>
-  type PackedFinding = [id: string, pkg: string, version: string, binaries: string[], fixed: string | null, kernel?: KernelUse | null]
+  type PackedFinding = [id: string, pkg: string, version: string, binaries: string[], fixed: string | null, kernel?: KernelUse | null, ubuntu?: UbuntuStatus, ubuntuAsOf?: number]
   type PackedMinion = Omit<MinionVulns, 'findings' | 'scannedAt' | keyof Kernels> & Kernels & { scannedAt: string; findings: PackedFinding[] }
-  type Packed = { builtAt: string; error: string | null; unchecked: number; vulns: Record<string, VulnInfo>; minions: PackedMinion[] }
+  type Packed = { builtAt: string; error: string | null; unchecked: number; ubuntu?: UbuntuLookup | null; vulns: Record<string, VulnInfo>; minions: PackedMinion[] }
   const p = JSON.parse(data) as Packed
   return {
     builtAt: new Date(p.builtAt),
     error: p.error,
     unchecked: p.unchecked,
+    ubuntu: (statuses && p.ubuntu) || null,
     minions: p.minions.map((m) => ({
       ...m,
       kernel: m.kernel ?? null,
       kernelInstalled: m.kernelInstalled ?? null,
       kernelChecked: m.kernelChecked ?? null,
       scannedAt: new Date(m.scannedAt),
-      findings: m.findings.filter(([id]) => p.vulns[id]).map(([id, pkg, version, binaries, fixed, kernel = null]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed, kernel })),
+      findings: m.findings
+        .filter(([id]) => p.vulns[id])
+        .map(([id, pkg, version, binaries, fixed, kernel = null, ubuntu, asOf]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed, kernel, ubuntu: (statuses && ubuntu) || null, ubuntuAsOf: statuses && asOf ? new Date(asOf) : null })),
     })),
   }
 }

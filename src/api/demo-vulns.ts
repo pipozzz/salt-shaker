@@ -1,5 +1,6 @@
 import type { FindingRow } from '../lib/export'
 import { actionable, kernelOfAll, type KernelUse } from '../lib/kernel'
+import { ubuntuOfAll, type UbuntuStatus } from '../lib/ubuntu'
 import { recordDemoAudit } from './demo-audit'
 import type { FindingTotals, InstalledPackage, MinionPackages, PackageSearch, Severity, SeverityCounts, Vuln, VulnAccepted, VulnAcceptance, VulnAffected, VulnDay, VulnFinding, VulnFixes, VulnMinion, VulnStatus, VulnSummary } from './server'
 
@@ -13,6 +14,8 @@ type Hit = [minion: string, version: string, fixed: string | null, binaries: str
 interface DemoVuln extends Vuln {
   package: string
   hits: Hit[]
+  /** what Ubuntu says about the package in a release that has no fix */
+  ubuntu?: Record<string, UbuntuStatus>
 }
 
 const ubuntu24 = (v: string) => `${v}ubuntu0.24.04.1`
@@ -42,6 +45,7 @@ const DEMO: DemoVuln[] = [
       ['web-01', '1.24.0-2ubuntu7', '1.24.0-2ubuntu7.1', ['nginx', 'nginx-common']],
       ['web-02', '1.24.0-2ubuntu7.1', null, ['nginx', 'nginx-common']],
     ],
+    ubuntu: { 'ubuntu 24.04': 'needs-triage' },
   },
   {
     id: 'DEMO-2026-0187',
@@ -81,6 +85,7 @@ const DEMO: DemoVuln[] = [
       // it runs a kernel from another source; from this one it only has the libc headers
       ['worker-01', '5.15.0-126.136', null, ['linux-libc-dev'], 'not-a-kernel'],
     ],
+    ubuntu: { 'ubuntu 24.04': 'pending', 'ubuntu 22.04': 'pending' },
   },
   {
     id: 'DEMO-2026-0219',
@@ -103,6 +108,7 @@ const DEMO: DemoVuln[] = [
       ['cache-01', '7.88.1-10+deb12u8', '7.88.1-10+deb12u9', ['curl', 'libcurl4']],
       ['worker-01', '7.81.0-1ubuntu1.18', null, ['curl', 'libcurl4']],
     ],
+    ubuntu: { 'ubuntu 22.04': 'needed' },
   },
   {
     id: 'DEMO-2026-0230',
@@ -121,6 +127,7 @@ const DEMO: DemoVuln[] = [
     summary: 'tar can follow a symlink outside the target directory when extracting with --keep-directory-symlink.',
     package: 'tar',
     hits: ['web-01', 'web-02', 'db-01', 'cache-01', 'worker-01'].map((m): Hit => [m, '1.35+dfsg-3', null, ['tar']]),
+    ubuntu: { 'ubuntu 24.04': 'deferred', 'ubuntu 22.04': 'ignored' },
   },
   {
     id: 'DEMO-2025-0977',
@@ -194,7 +201,7 @@ const minionsOf = (hits: Hit[]) => new Set(hits.map((h) => h[0])).size
 const isOverdue = (at: string | null) => !!at && Date.parse(at) <= Date.now()
 const isDueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && Date.parse(at) - Date.now() <= 3 * DAY
 
-const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0, deadlines: DEADLINES })
+const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0, ubuntu: { lookingUp: false, progress: null, failed: 0, error: null }, deadlines: DEADLINES })
 const fields = ({ id, cves, severity, score, summary }: Vuln): Vuln => ({ id, cves, severity, score, summary })
 
 /** As the server counts them, from one entry per hit; the demo's entries name no CVE, so each counts by its own id. */
@@ -218,8 +225,10 @@ function minionRow(minion: string): VulnMinion {
   return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, kernel: s.kernel ?? null, kernelInstalled: s.kernel ? true : null, kernelChecked: s.kernel ? !s.unchecked : null, packages: s.packages, error: null, counts, ...totals(visible().flatMap((v) => v.hits.filter((h) => h[0] === minion).map(() => v))), overdue, dueSoon }
 }
 
+/** Ubuntu's own status of a hit without a fix on one of its releases. */
+const ubuntuStatus = (v: DemoVuln, [minion, , fixed]: Hit): UbuntuStatus | null => (!fixed && SCANNED[minion].os.startsWith('ubuntu') ? (v.ubuntu?.[SCANNED[minion].os] ?? 'unknown') : null)
 /** What a hit says about the package on its minion. */
-const finding = (v: DemoVuln, h: Hit) => ({ package: v.package, version: h[1], binaries: h[3], fixed: h[2], kernel: h[4] ?? null, dueAt: dueAt(v, h) })
+const finding = (v: DemoVuln, h: Hit) => ({ package: v.package, version: h[1], binaries: h[3], fixed: h[2], kernel: h[4] ?? null, ubuntu: ubuntuStatus(v, h), ubuntuAsOf: null, dueAt: dueAt(v, h) })
 
 /** accepted in this browser session; the demo forgets them on reload */
 const accepted = new Map<string, VulnAcceptance>()
@@ -231,7 +240,7 @@ export const demoVulns = {
   report: () => {
     const list: VulnSummary[] = visible().map((v) => {
       const dues = v.hits.map((h) => dueAt(v, h)).filter((d): d is string => !!d)
-      return { ...fields(v), packages: [v.package], kernel: kernelOfAll(v.hits.map((h) => h[4] ?? null)), minions: minionsOf(v.hits), fixable: minionsOf(v.hits.filter(fixable)), dueAt: dues.sort()[0] ?? null, overdue: dues.filter(isOverdue).length }
+      return { ...fields(v), packages: [v.package], kernel: kernelOfAll(v.hits.map((h) => h[4] ?? null)), minions: minionsOf(v.hits), fixable: minionsOf(v.hits.filter(fixable)), ubuntu: ubuntuOfAll(v.hits.map((h) => ({ ubuntu: ubuntuStatus(v, h), ubuntuAsOf: null }))).ubuntu, ubuntuAsOf: null, dueAt: dues.sort()[0] ?? null, overdue: dues.filter(isOverdue).length }
     })
     list.sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.minions - a.minions)
     const acc: VulnAccepted[] = [...accepted].map(([id, a]) => {

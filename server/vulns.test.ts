@@ -1,14 +1,19 @@
 import { Hono } from 'hono'
 import { eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { release } from 'node:os'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../src/lib/inventory'
 import type { KernelUse } from '../src/lib/kernel'
+import type { Notifier } from './notify'
 import { vulnRoutes } from './routes/vulns'
+import type { SaltService } from './salt'
+import { Scheduler } from './scheduler'
 import { deadlineMessages, vulnMessage } from './summaries'
 import { openTestDatabase, testDialects } from './testdb'
 import type { Env } from './types'
+import { UbuntuVexClient, type VexFile } from './ubuntu-status'
 import { cvss3Score, ecosystemFor, findingTotals, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary, type FixDeadlines, type VulnReport } from './vulns'
 
 const NOW = Date.UTC(2026, 10, 1, 11)
@@ -158,7 +163,7 @@ describe('vulnInfo', () => {
 
 describe('severityCounts', () => {
   const vuln = { id: 'CVE-1', summary: '', cves: [], severity: 'high' as const, score: null, fixed: {} }
-  const inPackage = (name: string, fixed: string | null, kernel: KernelUse | null = null) => ({ vuln, package: name, version: '1', binaries: [name], fixed, kernel })
+  const inPackage = (name: string, fixed: string | null, kernel: KernelUse | null = null) => ({ vuln, package: name, version: '1', binaries: [name], fixed, kernel, ubuntu: null, ubuntuAsOf: null })
 
   it('counts a vulnerability once, with a fix when any of the packages it is in has one', () => {
     expect(severityCounts([inPackage('binutils', null), inPackage('gdb', '2')])).toMatchObject({ high: 1, fixable: 1 })
@@ -185,9 +190,10 @@ describe('vulnScanSummary', () => {
     builtAt: new Date(NOW),
     error: null,
     unchecked: 0,
+    ubuntu: null,
     minions: kernels.map((kernel, i) => ({
       minion: `web-${i}`, jid: '1', scannedAt: new Date(NOW), os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', kernel: null, kernelInstalled: null, kernelChecked: null, packages: 1, error: null,
-      findings: [{ vuln: { id: 'CVE-1', summary: '', cves: [], severity: 'critical' as const, score: null, fixed: {} }, package: 'linux', version: '1', binaries: [], fixed: '2', kernel }],
+      findings: [{ vuln: { id: 'CVE-1', summary: '', cves: [], severity: 'critical' as const, score: null, fixed: {} }, package: 'linux', version: '1', binaries: [], fixed: '2', kernel, ubuntu: null, ubuntuAsOf: null }],
     })),
   })
 
@@ -208,7 +214,7 @@ describe('vulnScanSummary', () => {
 })
 
 describe('findingTotals', () => {
-  const finding = (id: string, cves: string[], version = '1') => ({ vuln: { id, summary: '', cves, severity: 'high' as const, score: null, fixed: {} }, package: 'openssl', version, binaries: [], fixed: null, kernel: null })
+  const finding = (id: string, cves: string[], version = '1') => ({ vuln: { id, summary: '', cves, severity: 'high' as const, score: null, fixed: {} }, package: 'openssl', version, binaries: [], fixed: null, kernel: null, ubuntu: null, ubuntuAsOf: null })
 
   it('counts each CVE once and every finding', () => {
     // two versions on one minion, one of them on another too
@@ -257,16 +263,44 @@ function fakeOsv(affects: Record<string, string[]>, records: Record<string, obje
   return { client: new OsvClient('https://osv.test', fetchFn), calls, requests, fetchFn }
 }
 
+const realVex = (cve: string) => JSON.parse(readFileSync(new URL(`./fixtures/ubuntu-vex/${cve}.json`, import.meta.url), 'utf8')) as VexFile
+
+/**
+ * A fake of Canonical's VEX files, by CVE; there is none for any other. `asked` has each request, as the
+ * CVE and the ETag it came with. Change a file's `rev` and it's another one; `answer` is for anything else.
+ */
+function fakeVex(files: Record<string, object>) {
+  const fake = {
+    asked: [] as string[],
+    rev: {} as Record<string, number>,
+    answer: (() => undefined) as (cve: string) => Response | undefined | Promise<Response | undefined>,
+  }
+  return Object.assign(fake, {
+    client: new UbuntuVexClient('https://vex.test', async (url, init) => {
+      const cve = /^https:\/\/vex\.test\/\d{4}\/(CVE-\d+-\d+)\.json$/.exec(url)![1]
+      const match = new Headers(init?.headers).get('if-none-match')
+      fake.asked.push(match ? `${cve} ${match}` : cve)
+      const other = await fake.answer(cve)
+      if (other) return other
+      if (!files[cve]) return new Response('404: Not Found', { status: 404 })
+      const etag = `W/"${fake.rev[cve] ?? 1}"`
+      return match === etag ? new Response(null, { status: 304, headers: { etag } }) : Response.json(files[cve], { headers: { etag } })
+    }),
+  })
+}
+
 /**
  * A fully updated Ubuntu 26.04 host: an older kernel is still installed next to the current one, most
  * of its CVEs are in both and none has a fix yet but one, which the current kernel fixed, and openssl
  * is the one package to upgrade. `uname` is the running kernel: the current one by default, null for
- * a scan from before it was printed. `affects` and `records` go to fakeOsv().
+ * a scan from before it was printed. `affects` and `records` go to fakeOsv(), `vex` to fakeVex(): the
+ * first two kernel CVEs are real ones that Canonical has a file about, and so is `deferred` in openssl.
  */
 function patchedUbuntu(uname: string | null = '7.0.0-56-generic') {
   const ratings = ['critical', 'high', 'medium', 'medium', 'low', 'negligible']
-  const kernel = Array.from({ length: 60 }, (_, i) => ({ id: `UBUNTU-CVE-2026-${40001 + i}`, rating: ratings[i % ratings.length] }))
+  const kernel = Array.from({ length: 60 }, (_, i) => ({ id: `UBUNTU-${['CVE-2012-4542', 'CVE-2026-161745'][i] ?? `CVE-2026-${40001 + i}`}`, rating: ratings[i % ratings.length] }))
   const openssl = 'UBUNTU-CVE-2026-50001'
+  const deferred = 'UBUNTU-CVE-2026-95690'
   const fixedKernel = 'UBUNTU-CVE-2026-30001'
   const record = (id: string, rating: string, details: string, affected: [ecosystem: string, name: string, fixed?: string][]) => ({
     id,
@@ -293,11 +327,15 @@ function patchedUbuntu(uname: string | null = '7.0.0-56-generic') {
     fixedKernel,
     /** the one with a fix on 26.04, and none on 24.04 */
     fixable: openssl,
+    /** one without a fix in openssl; nothing is affected by it unless a test adds it */
+    deferred,
+    vex: Object.fromEntries(['CVE-2012-4542', 'CVE-2026-161745', 'CVE-2026-95690'].map((cve) => [cve, realVex(cve)])),
     affects: { 'linux@7.0.0-48.48': [...ids, fixedKernel], 'linux@7.0.0-56.56': ids.slice(0, 48), 'openssl@3.5.5-1ubuntu3': [openssl] } as Record<string, string[]>,
     records: Object.fromEntries(
       [
         ...kernel.map((k) => record(k.id, k.rating, 'A flaw in the kernel', [['Ubuntu:26.04:LTS', 'linux']])),
         record(fixedKernel, 'critical', 'A flaw in the kernel', [['Ubuntu:26.04:LTS', 'linux', '7.0.0-56.56']]),
+        record(deferred, 'medium', 'A flaw in openssl', [['Ubuntu:26.04:LTS', 'openssl'], ['Ubuntu:24.04:LTS', 'openssl']]),
         record(openssl, 'high', 'A flaw in openssl', [['Ubuntu:26.04:LTS', 'openssl', '3.5.5-1ubuntu3.1'], ['Ubuntu:24.04:LTS', 'openssl']]),
       ].map((r) => [r.id, r]),
     ),
@@ -772,7 +810,7 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     await scan('1', 0, { web: { ret: host.inventory } })
     await new VulnService(db, schema, fakeOsv(host.affects, host.records).client, { now: () => NOW }).get()
     /** what an instance that only reads the saved report shows */
-    const reader = () => new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => NOW + 11_000, builds: false })
+    const reader = () => new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => NOW + 11_000, builds: false, ubuntu: fakeVex({}).client })
     const shown = async () => (await reader().get()).report!.minions[0]
     const now = await shown()
     expect(now).toMatchObject({ minion: 'web', kernel: '7.0.0-56-generic', kernelInstalled: true, kernelChecked: true })
@@ -782,7 +820,8 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     // the same report as the version before saved it
     const t = schema.vulnReport
     const [row] = await db.select().from(t).where(eq(t.id, 'current'))
-    const saved = JSON.parse(row.data) as { minions: Array<{ kernel?: string; kernelInstalled?: boolean; kernelChecked?: boolean; findings: unknown[][] }> }
+    const saved = JSON.parse(row.data) as { ubuntu?: null; minions: Array<{ kernel?: string; kernelInstalled?: boolean; kernelChecked?: boolean; findings: unknown[][] }> }
+    delete saved.ubuntu
     for (const m of saved.minions) {
       delete m.kernel
       delete m.kernelInstalled
@@ -796,8 +835,483 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     expect(before.findings).toHaveLength(110)
     expect([...new Set(before.findings.map((f) => f.kernel))]).toEqual([null])
     expect(severityCounts(before.findings)).toMatchObject({ fixable: 2, inactive: 0 })
+    // nor does it say anything about Ubuntu's statuses, not even that they're unknown
+    expect((await reader().get()).report!.ubuntu).toBeNull()
+    expect([...new Set(before.findings.map((f) => f.ubuntu))]).toEqual([null])
     // the inventory names the running kernel, but the packages have no other labels than the findings
     expect(new Set((await reader().minionPackages('web'))!.packages.map((p) => p.kernel))).toEqual(new Set([null]))
+  })
+
+  /** A patched Ubuntu host, one on the release before, and a Debian one, none of whose kernels has a fix. */
+  async function ubuntuFleet() {
+    const opened = await setup()
+    const host = patchedUbuntu()
+    const affects = {
+      ...host.affects,
+      'openssl@3.5.5-1ubuntu3': [host.fixable, host.deferred],
+      'openssl@3.0.13-0ubuntu3.6': [host.deferred],
+      'linux-hwe-6.11@6.11.0-29.29~24.04.1': [host.unfixed[1]],
+      'linux@6.12.90-1': ['DEBIAN-CVE-2026-161745'],
+    }
+    const records = {
+      ...host.records,
+      'DEBIAN-CVE-2026-161745': kernelFlaw('DEBIAN-CVE-2026-161745', 'Debian:13', { linux: null }),
+    }
+    const inventories = {
+      web: { ret: host.inventory },
+      old: { ret: inventory('ubuntu\t24.04\t24.04.3 LTS (Noble Numbat)', 'openssl\t3.0.13-0ubuntu3.6\tlibssl3t64', 'linux-hwe-6.11\t6.11.0-29.29~24.04.1\tlinux-modules-6.11.0-29-generic') },
+      deb: { ret: inventory('debian\t13\t13 (trixie)', 'linux\t6.12.90-1\tlinux-libc-dev') },
+    }
+    return { ...opened, host, affects, records, inventories, osv: fakeOsv(affects, records), vex: fakeVex(host.vex) }
+  }
+  /** Every status in a report, as `minion CVE package: status`, with the date of one that's out of date; each once. */
+  const statuses = (report: VulnReport) =>
+    [...new Set(report.minions.flatMap((m) => m.findings.flatMap((f) => (f.ubuntu ? [`${m.minion} ${f.vuln.cves[0]} ${f.package}: ${f.ubuntu}${f.ubuntuAsOf ? ` as of ${f.ubuntuAsOf.toISOString()}` : ''}`] : []))))].sort()
+  const known = (report: VulnReport) => statuses(report).filter((s) => !s.endsWith(': unknown'))
+  const KNOWN = ['old CVE-2026-161745 linux-hwe-6.11: ignored', 'old CVE-2026-95690 openssl: deferred', 'web CVE-2012-4542 linux: ignored', 'web CVE-2026-161745 linux: pending', 'web CVE-2026-95690 openssl: deferred']
+
+  it("looks up Ubuntu's status of what has no fix once the report is there, and saves it again for the others", async () => {
+    const { db, schema, scan, host, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, inventories)
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    vex.answer = () => gate.then(() => undefined)
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client, fixDeadlines: { high: 30 } })
+    const silent = fakeVex({})
+    const web = new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => now, builds: false, ubuntu: silent.client })
+
+    // the report is complete without them, and so are its daily totals and deadlines
+    const first = await svc.get(10 * 60_000)
+    expect(first).toMatchObject({ updating: false, report: { error: null, ubuntu: { lookingUp: true, failed: 0, error: null } } })
+    expect(known(first.report!)).toEqual([])
+    const counts = first.report!.minions.map((m) => [m.minion, severityCounts(m.findings), m.findings.length])
+    const totals = (await svc.trend(0))[0]
+    expect(totals).toMatchObject({ fixable: 1, minions: 3, affected: 3 })
+    expect((await svc.dueDates(first.report)).size).toBe(1)
+    expect((await web.get()).report!.ubuntu).toEqual({ lookingUp: true, failed: 0, error: null })
+    // every finding without a fix on Ubuntu says that its status isn't known; the others say nothing
+    for (const m of first.report!.minions) for (const f of m.findings) expect(f.ubuntu, `${m.minion} ${f.vuln.id}`).toBe(m.minion === 'deb' || f.fixed ? null : 'unknown')
+    expect(svc.ubuntuProgress).toEqual({ done: 0, total: 61 })
+
+    now += 11_000
+    release()
+    await svc.lookup
+    const second = await svc.get()
+    expect(second).toMatchObject({ updating: false, report: { error: null, ubuntu: { lookingUp: false, failed: 0, error: null } } })
+    // still from when OSV.dev was asked; only the saved row has a later time, for the others to see that it's another one
+    expect(+second.report!.builtAt).toBe(NOW)
+    expect(+(await db.select().from(schema.vulnReport))[0].builtAt).toBe(NOW + 11_000)
+    expect(known(second.report!)).toEqual(KNOWN)
+    // the made-up CVEs have no file, which isn't a failure
+    expect(statuses(second.report!)).toHaveLength(KNOWN.length + 58)
+    expect(svc.ubuntuProgress).toBeNull()
+    // one request per CVE, for both releases and both kernels; none for what has a fix, or for Debian
+    expect([...vex.asked].sort()).toEqual([...host.unfixed, host.deferred].map((id) => id.replace('UBUNTU-', '')).sort())
+    // no status changes a count
+    expect(second.report!.minions.map((m) => [m.minion, severityCounts(m.findings), m.findings.length])).toEqual(counts)
+    expect((await svc.trend(0))[0]).toEqual(totals)
+    expect((await svc.dueDates(second.report)).size).toBe(1)
+
+    // an instance that only serves the page has them too, and asks nobody
+    const shown = (await web.get()).report!
+    expect(shown.builtAt).toEqual(second.report!.builtAt)
+    expect(statuses(shown)).toEqual(statuses(second.report!))
+    expect(shown.ubuntu).toEqual(second.report!.ubuntu)
+    expect(silent.asked).toEqual([])
+
+    // the next build has them at once, with nothing to ask or to save a second time
+    vex.asked.length = 0
+    now += 2 * 3600_000
+    const next = (await svc.get()).report!
+    await svc.lookup
+    expect((await svc.get()).report).toBe(next)
+    expect(+next.builtAt).toBe(now)
+    expect(known(next)).toEqual(KNOWN)
+    expect(next.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    expect(vex.asked).toEqual([])
+  })
+
+  it("counts an hour to the next report from when OSV.dev was asked, not from the end of the lookup", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    vex.answer = () => gate.then(() => undefined)
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    const web = new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => now, builds: false, ubuntu: vex.client })
+    await svc.get()
+    expect((await web.get()).report!.ubuntu!.lookingUp).toBe(true)
+    now += 50 * 60_000
+    release()
+    await svc.lookup
+    for (const s of [svc, web]) {
+      const { report } = await s.get()
+      expect(known(report!)).toEqual(KNOWN.filter((k) => k.startsWith('web')))
+      expect(+report!.builtAt).toBe(NOW)
+    }
+    // the one that only shows it doesn't read it again while it's the same
+    const shown = (await web.get()).report
+    now += 9 * 60_000
+    expect((await web.get()).report).toBe(shown)
+    expect(+(await svc.get()).report!.builtAt).toBe(NOW)
+    now += 2 * 60_000
+    expect(+(await svc.get()).report!.builtAt).toBe(now)
+    await svc.lookup
+    expect(+(await web.get()).report!.builtAt).toBe(now)
+  })
+
+  it('has files it cannot make sense of count as not read, and goes on with the rest', async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    // more in a row than requests at a time
+    const odd = (cve: string) => /-400[01]\d$/.test(cve)
+    vex.answer = (cve) => (odd(cve) ? Response.json({ statements: [{ status: 'affected', action_statement: null, products: [{ '@id': 'pkg:deb/ubuntu/linux@1?arch=source&distro=resolute' }] }] }) : undefined)
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    await svc.get()
+    await svc.lookup
+    expect(vex.asked).toHaveLength(61)
+    const { report } = await svc.get()
+    expect(known(report!)).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+    expect(report!.ubuntu).toEqual({ lookingUp: false, failed: 17, error: expect.stringMatching(/^vex\.test sent a file about CVE-2026-400\d\d that the server can't read$/) })
+    const rows = await db.select().from(schema.ubuntuStatus)
+    expect(rows).toHaveLength(61 - 17)
+    expect(rows.filter((r) => odd(r.cve))).toEqual([])
+  })
+
+  it("only says that the server couldn't store them when that's so, and keeps what it knew", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    await svc.get()
+    await svc.lookup
+    now += 13 * 3600_000
+    const insert = db.insert.bind(db)
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(db, 'insert').mockImplementation(((table: Parameters<typeof insert>[0]) => {
+      if ((table as unknown) === schema.ubuntuStatus) throw new Error('disk full')
+      return insert(table)
+    }) as typeof db.insert)
+    try {
+      await svc.get()
+      await svc.lookup
+      const { report } = await svc.get()
+      expect(report).toMatchObject({ error: null, ubuntu: { lookingUp: false, failed: 61, error: "the server couldn't store them" } })
+      expect(known(report!)).toEqual(KNOWN.filter((s) => s.startsWith('web')).map((s) => `${s} as of ${new Date(NOW).toISOString()}`))
+      expect(warned).toHaveBeenCalledWith(expect.stringContaining('statuses failed'), expect.objectContaining({ message: 'disk full' }))
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('stops asking an address that has none of the files for thousands of them', async () => {
+    const { db, schema, scan } = await setup()
+    const flaws = Array.from({ length: 300 }, (_, i) => kernelFlaw(`UBUNTU-CVE-2026-${1000 + i}`, 'Ubuntu:26.04:LTS', { linux: null }))
+    const osv = fakeOsv({ 'linux@7.0.0-56.56': flaws.map((f) => f.id) }, Object.fromEntries(flaws.map((f) => [f.id, f])))
+    await scan('1', 0, { web: { ret: inventory('ubuntu\t26.04\t26.04.1 LTS (Resolute Raccoon)', 'linux\t7.0.0-56.56\tlinux-libc-dev') } })
+    const vex = fakeVex({})
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    await svc.get()
+    await svc.lookup
+    expect((await svc.get()).report!.ubuntu).toEqual({ lookingUp: false, failed: 300, error: 'no file found at vex.test' })
+    // a hundred, and those that were sent with the last of them
+    expect(vex.asked.length).toBeGreaterThanOrEqual(100)
+    expect(vex.asked.length).toBeLessThan(108)
+  })
+
+  it("doesn't take an address that has none of the files for Ubuntu having nothing to say", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    const looked = async () => {
+      vex.asked.length = 0
+      await svc.get()
+      await svc.lookup
+      return (await svc.get()).report!
+    }
+    const nowhere = () => new Response('404: Not Found', { status: 404 })
+    vex.answer = nowhere
+    const wrong = await looked()
+    expect(vex.asked).toHaveLength(61)
+    expect(wrong.ubuntu).toEqual({ lookingUp: false, failed: 61, error: 'no file found at vex.test' })
+    expect(await db.select().from(schema.ubuntuStatus)).toEqual([])
+
+    // with the address corrected, the next report has them; what has no file there is settled
+    now += 2 * 3600_000
+    vex.answer = () => undefined
+    const right = await looked()
+    expect(vex.asked).toHaveLength(61)
+    expect(known(right)).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+    expect(right.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    const rows = await db.select().from(schema.ubuntuStatus)
+    expect(rows.filter((r) => r.status === 'unknown')).toHaveLength(58)
+
+    // when the files move away later, what was known stays
+    const read = ` as of ${new Date(now).toISOString()}`
+    now += 13 * 3600_000
+    vex.answer = nowhere
+    const moved = await looked()
+    expect(known(moved)).toEqual(KNOWN.filter((s) => s.startsWith('web')).map((s) => s + read))
+    expect(moved.ubuntu).toEqual({ lookingUp: false, failed: 61, error: 'no file found at vex.test' })
+    const byKey = (list: typeof rows) => [...list].sort((a, b) => a.cve.localeCompare(b.cve))
+    expect(byKey(await db.select().from(schema.ubuntuStatus))).toEqual(byKey(rows))
+
+    // "unchanged" is from an address that has them, too: now the file of one is gone
+    now += 2 * 3600_000
+    vex.answer = (cve) => (cve === 'CVE-2012-4542' ? nowhere() : undefined)
+    const gone = await looked()
+    expect(known(gone)).toEqual(KNOWN.filter((s) => s.startsWith('web') && !s.includes('CVE-2012-4542')))
+    expect(gone.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+  })
+
+  it("doesn't say for ever that a worker is looking them up, when it stopped and didn't come back", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    vex.answer = () => new Promise(() => undefined)
+    let now = NOW
+    const only = { now: () => now, builds: false, ubuntu: vex.client }
+    await new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client }).get()
+    const web = new VulnService(db, schema, osv.client, only)
+    for (const minutes of [0, 119]) {
+      now = NOW + minutes * 60_000
+      expect((await web.get()).report!.ubuntu, `${minutes} minutes`).toEqual({ lookingUp: true, failed: 0, error: null })
+    }
+    now = NOW + 121 * 60_000
+    const stopped = { lookingUp: false, failed: 0, error: 'the lookup stopped before it was done' }
+    const { report } = await web.get()
+    expect(report!.ubuntu).toEqual(stopped)
+    expect((await web.get()).report).toBe(report)
+    // nor does one that starts then
+    expect((await new VulnService(db, schema, osv.client, only).get()).report!.ubuntu).toEqual(stopped)
+
+    // the worker is back
+    vex.answer = () => undefined
+    const back = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    await back.get()
+    await back.lookup
+    now += 11_000
+    const shown = (await web.get()).report!
+    expect(shown.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    expect(known(shown)).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+  })
+
+  it("asks again after 12 hours with the file's ETag, unless a release or package is new", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    const { web, old } = inventories
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    const looked = async () => {
+      vex.asked.length = 0
+      await svc.get()
+      await svc.lookup
+      return (await svc.get()).report!
+    }
+    /** the requests about the CVEs that have a file */
+    const asked = () => vex.asked.filter((a) => /-(4542|161745|95690)\b/.test(a)).sort()
+    await scan('1', 0, { web })
+    expect(known(await looked())).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+    expect(asked()).toEqual(['CVE-2012-4542', 'CVE-2026-161745', 'CVE-2026-95690'])
+
+    now += 13 * 3600_000
+    vex.rev['CVE-2026-95690'] = 2
+    const again = await looked()
+    expect(known(again)).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+    expect(asked()).toEqual(['CVE-2012-4542 W/"1"', 'CVE-2026-161745 W/"1"', 'CVE-2026-95690 W/"1"'])
+    expect(vex.asked).toHaveLength(61)
+    const rows = await db.select().from(schema.ubuntuStatus)
+    expect(rows).toHaveLength(61)
+    // what didn't change counts as read now too
+    expect(new Set(rows.map((r) => +r.fetchedAt))).toEqual(new Set([now]))
+    expect(rows.find((r) => r.cve === 'CVE-2026-95690')).toMatchObject({ release: 'resolute', package: 'openssl', status: 'deferred', etag: 'W/"2"' })
+
+    // a second release: these files are there, but "unchanged" would say nothing about it
+    await scan('2', 5, { old })
+    now += 60_000
+    expect(known(await looked())).toEqual(KNOWN)
+    expect(vex.asked.sort()).toEqual(['CVE-2026-161745', 'CVE-2026-95690'])
+    // and after that one request answers for both
+    now += 13 * 3600_000
+    expect(known(await looked())).toEqual(KNOWN)
+    expect(asked()).toEqual(['CVE-2012-4542 W/"1"', 'CVE-2026-161745 W/"1"', 'CVE-2026-95690 W/"2"'])
+  })
+
+  it("keeps the last known statuses when they can't be read, says since when, and gives up after 8 failures in a row", async () => {
+    const { db, schema, scan, inventories, affects, records, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client, fixDeadlines: { high: 30 } })
+    const looked = async () => {
+      vex.asked.length = 0
+      await svc.get()
+      await svc.lookup
+      return (await svc.get()).report!
+    }
+    await looked()
+
+    // a day later nothing answers, and one more CVE is known
+    now += 86400_000
+    affects['openssl@3.5.5-1ubuntu3'].push('UBUNTU-CVE-2026-50002')
+    Object.assign(records, { 'UBUNTU-CVE-2026-50002': { id: 'UBUNTU-CVE-2026-50002', details: 'Another flaw in openssl', affected: [{ package: { name: 'openssl', ecosystem: 'Ubuntu:26.04:LTS' } }] } })
+    vex.answer = () => Promise.reject(new TypeError('fetch failed', { cause: new Error('connect ETIMEDOUT') }))
+    const old = ` as of ${new Date(NOW).toISOString()}`
+    const outage = await looked()
+    expect(vex.asked).toHaveLength(8)
+    expect(known(outage)).toEqual(KNOWN.filter((s) => s.startsWith('web')).map((s) => s + old))
+    expect(statuses(outage)).toContain('web CVE-2026-50002 openssl: unknown')
+    expect(outage).toMatchObject({ error: null, ubuntu: { lookingUp: false, failed: 62, error: 'connect ETIMEDOUT' } })
+    // the day has its totals, and the fix its deadline
+    expect(await svc.trend(0)).toMatchObject([{ fixable: 1, affected: 1 }])
+    expect((await svc.dueDates(outage)).size).toBe(1)
+    // also where it's only shown
+    const web = new VulnService(db, schema, osv.client, { now: () => now, builds: false, ubuntu: vex.client })
+    expect(statuses((await web.get()).report!)).toEqual(statuses(outage))
+
+    // failures in between don't end it
+    now += 2 * 3600_000
+    let n = 0
+    let answered = 0
+    // one that has a file, and every third
+    vex.answer = (cve) => (++n % 3 && cve !== 'CVE-2012-4542' ? new Response('', { status: 502 }) : void answered++)
+    const patchy = await looked()
+    expect(vex.asked).toHaveLength(62)
+    expect(answered).toBeGreaterThanOrEqual(20)
+    expect(patchy.ubuntu).toEqual({ lookingUp: false, failed: 62 - answered, error: 'vex.test answered 502' })
+
+    // the next report goes on with the rest
+    now += 2 * 3600_000
+    vex.answer = () => undefined
+    const back = await looked()
+    expect(vex.asked).toHaveLength(62 - answered)
+    expect(back.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    expect(known(back)).toEqual(KNOWN.filter((s) => s.startsWith('web')))
+  })
+
+  it('stops at once when the other side says that it is too much', async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    // the first one is refused; the seven sent with it are answered, and used
+    let n = 0
+    vex.answer = () => (n++ ? undefined : new Response('', { status: 429 }))
+    await svc.get()
+    await svc.lookup
+    expect(vex.asked).toHaveLength(8)
+    expect((await svc.get()).report).toMatchObject({ error: null, ubuntu: { lookingUp: false, failed: 61 - 7, error: 'vex.test answered 429' } })
+  })
+
+  it('goes on after one that is forbidden, as some servers say of a file that is not there', async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    let n = 0
+    vex.answer = () => (n++ % 8 ? undefined : new Response('', { status: 403 }))
+    await svc.get()
+    await svc.lookup
+    expect(vex.asked).toHaveLength(61)
+    expect((await svc.get()).report).toMatchObject({ error: null, ubuntu: { lookingUp: false, failed: 8, error: 'vex.test answered 403' } })
+  })
+
+  it('leaves the rest to the next report when one comes in between', async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, { web: inventories.web })
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const saved = async () => (await db.select().from(schema.vulnReport))[0]
+    // how many minions the saved report has whenever a file is asked for from then on, and whether it waits for more
+    const seen = new Set<string>()
+    vex.answer = async () => {
+      await gate
+      const { minions, ubuntu } = JSON.parse((await saved()).data) as { minions: unknown[]; ubuntu: { lookingUp: boolean } }
+      seen.add(`${minions.length} ${ubuntu.lookingUp}`)
+      return undefined
+    }
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, ubuntu: vex.client })
+    await svc.get()
+    await scan('2', 5, { old: inventories.old })
+    now += 60_000
+    const second = (await svc.get()).report!
+    expect(second.minions.map((m) => m.minion).sort()).toEqual(['old', 'web'])
+    expect(second.ubuntu!.lookingUp).toBe(true)
+
+    release()
+    await svc.lookup
+    const { report, updating } = await svc.get()
+    expect(updating).toBe(false)
+    expect(known(report!)).toEqual(KNOWN)
+    expect(report!.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    // the first eight of the one before count, except the ones that the second release needs too
+    const twice = vex.asked.filter((a, i) => vex.asked.indexOf(a) !== i)
+    expect(twice.filter((a) => !/-(161745|95690)$/.test(a))).toEqual([])
+    expect(new Set(vex.asked).size).toBe(61)
+    // the one before never takes the place of the newer one, nor ends its lookup, not even for a moment
+    expect(seen).toEqual(new Set(['2 true']))
+    expect((JSON.parse((await saved()).data) as { ubuntu: object }).ubuntu).toEqual(report!.ubuntu)
+  })
+
+  it("neither asks for nor shows Ubuntu's statuses when they're off, and says so little about what it can't ask", async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    await scan('1', 0, inventories)
+    const on = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    await on.get()
+    await on.lookup
+    expect(known((await on.get()).report!)).toEqual(KNOWN)
+    vex.asked.length = 0
+
+    // the table has them, and so has the saved report
+    for (const builds of [true, false]) {
+      const off = new VulnService(db, schema, osv.client, { now: () => NOW + 60_000, builds, ubuntu: null })
+      const { report } = await off.get()
+      await off.lookup
+      expect(report!.ubuntu, `builds: ${builds}`).toBeNull()
+      expect(statuses(report!)).toEqual([])
+      if (!builds) expect(report!.minions).toHaveLength(3)
+    }
+    expect(vex.asked).toEqual([])
+  })
+
+  it("has an unknown status where nothing tells the release or the CVE, and doesn't ask", async () => {
+    const { db, schema, scan, host, vex } = await ubuntuFleet()
+    const named = { id: 'UBUNTU-X', upstream: ['CVE-2026-161745', 'CVE-2012-4542'], details: 'Two at once', affected: [{ package: { name: 'bash', ecosystem: 'Ubuntu:26.04:LTS' } }] }
+    await scan('1', 0, {
+      // no codename in its version
+      web: { ret: inventory('ubuntu\t26.04\t26.04 LTS', 'openssl\t3.5.5-1ubuntu3\tlibssl3t64') },
+      db: { ret: inventory('ubuntu\t26.04\t26.04 LTS (Resolute Raccoon)', 'bash\t5.3-2ubuntu1\tbash') },
+    })
+    const svc = new VulnService(db, schema, fakeOsv({ 'openssl@3.5.5-1ubuntu3': [host.deferred], 'bash@5.3-2ubuntu1': ['UBUNTU-X'] }, { ...host.records, 'UBUNTU-X': named }).client, { now: () => NOW, ubuntu: vex.client })
+    const { report } = await svc.get()
+    await svc.lookup
+    expect(report!.ubuntu).toEqual({ lookingUp: false, failed: 0, error: null })
+    expect(report!.minions.map((m) => [m.minion, m.findings.map((f) => f.ubuntu)]).sort()).toEqual([['db', ['unknown']], ['web', ['unknown']]])
+    expect(vex.asked).toEqual([])
+  })
+
+  it('summarizes a scheduled scan without waiting for the statuses', async () => {
+    const { db, schema, scan, inventories, osv, vex } = await ubuntuFleet()
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    vex.answer = () => gate.then(() => new Response('', { status: 503 }))
+    const [s] = await db.insert(schema.schedule).values({ name: 'nightly', kind: 'vulns', target: 'web', targetType: 'glob', cron: '* * * * *', createdAt: new Date(NOW) }).returning()
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW, ubuntu: vex.client })
+    const sent: { title: string; severity: string }[] = []
+    const scheduler = new Scheduler(db, schema, { call: async () => ({ jid: '1', minions: ['web'] }) } as unknown as SaltService, { emit: async (_event: string, m: { title: string; severity: string }) => void sent.push(m) } as unknown as Notifier, async () => undefined)
+    scheduler.vulns = svc
+    await scheduler.run(s)
+    // recorded by the run just now; the service's clock is another one
+    await db.delete(schema.job)
+    await scan('1', 0, { web: inventories.web })
+    await scheduler.tick()
+    const summary = async () => JSON.parse((await db.select().from(schema.schedule).where(eq(schema.schedule.id, s.id)))[0].lastSummary ?? 'null')
+    await vi.waitFor(async () => expect(await summary()).not.toBeNull())
+    expect(await summary()).toMatchObject({ scanned: 1, affected: 1, critical: 10, high: 11, fixable: 1 })
+    expect(new Set(sent.map((m) => m.title)).size).toBe(1)
+    expect((await svc.get()).report!.ubuntu!.lookingUp).toBe(true)
+    release()
+    await svc.lookup
+    expect((await svc.get()).report!.ubuntu).toMatchObject({ lookingUp: false, failed: 61 })
   })
 
   it('only shows what a worker built on an instance that does not build (ROLE=web)', async () => {
@@ -925,7 +1439,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
   })
 
   /** The API after one scan that returned these inventories by minion, asked as a viewer who sees `visibleTo()`. */
-  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>, { visibleTo, fixDeadlines }: { visibleTo?: () => Promise<Set<string> | null>; fixDeadlines?: FixDeadlines } = {}) {
+  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>, { visibleTo, fixDeadlines, ubuntu, now = () => NOW }: { visibleTo?: () => Promise<Set<string> | null>; fixDeadlines?: FixDeadlines; ubuntu?: UbuntuVexClient; now?: () => number } = {}) {
     const opened = await openTestDatabase(dialect)
     close = opened.close
     const { db, schema } = opened
@@ -937,8 +1451,9 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
       c.set('user', { id: 'ann', name: 'ann', username: 'ann', role: 'viewer' })
       await next()
     })
-    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW, fixDeadlines }), visibleTo }))
-    return (path: string) => app.request(`/api${path}`)
+    const svc = new VulnService(db, schema, osv.client, { now, fixDeadlines, ubuntu })
+    app.route('/api', vulnRoutes({ vulns: svc, visibleTo }))
+    return Object.assign((path: string) => app.request(`/api${path}`), { svc })
   }
 
   it('tells what a fully updated Ubuntu host can fix now from what has no fix yet, in the report and the export', async () => {
@@ -1087,13 +1602,76 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     expect(vulns.find((v) => v.id === host.fixedKernel)).toMatchObject({ kernel: null, fixable: 2 })
   })
 
+  it("has Ubuntu's own status on findings and vulnerabilities, and how the lookup goes", async () => {
+    const host = patchedUbuntu()
+    const [ignored, pending] = host.unfixed
+    const old = inventory('ubuntu\t24.04\t24.04.3 LTS (Noble Numbat)', 'openssl\t3.0.13-0ubuntu3.6\tlibssl3t64', 'linux-hwe-6.11\t6.11.0-29.29~24.04.1\tlinux-modules-6.11.0-29-generic')
+    const affects = { ...host.affects, 'openssl@3.5.5-1ubuntu3': [host.fixable, host.deferred], 'openssl@3.0.13-0ubuntu3.6': [host.fixable, host.deferred], 'linux-hwe-6.11@6.11.0-29.29~24.04.1': [pending] }
+    const vex = fakeVex(host.vex)
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    vex.answer = () => gate.then(() => undefined)
+    let now = NOW
+    const get = await scanned({ 'web-01': host.inventory, 'old-01': old }, fakeOsv(affects, host.records), { ubuntu: vex.client, now: () => now })
+    const json = async <T>(path: string) => (await (await get(path)).json()) as T
+    type Status = { updating: boolean; error: string | null; ubuntu: object | null }
+    type Stated = { id: string; minion: string; package: string; version: string; ubuntu: string | null; ubuntuAsOf: string | null }
+    const listed = async () => {
+      const { vulns } = await json<{ vulns: (Stated & { fixable: number; minions: number })[] }>('/vulns')
+      return Object.fromEntries([ignored, pending, host.deferred, host.fixable, host.fixedKernel].map((id) => [id, vulns.find((v) => v.id === id)!]).map(([id, v]) => [id, [(v as Stated).ubuntu, (v as Stated).ubuntuAsOf]]))
+    }
+
+    expect(await json<Status>('/vulns')).toMatchObject({ updating: false, error: null, ubuntu: { lookingUp: true, progress: { done: 0, total: 62 }, failed: 0, error: null } })
+    expect((await listed())[pending]).toEqual(['unknown', null])
+    release()
+    await get.svc.lookup
+    expect((await json<Status>('/vulns')).ubuntu).toEqual({ lookingUp: false, progress: null, failed: 0, error: null })
+    const all = {
+      [ignored]: ['ignored', null],
+      // pending in the one release's kernel, ignored in the other's
+      [pending]: ['differs', null],
+      [host.deferred]: ['deferred', null],
+      // only where it has no fix
+      [host.fixable]: ['unknown', null],
+      [host.fixedKernel]: [null, null],
+    }
+    expect(await listed()).toEqual(all)
+
+    const of = (r: Stated) => [r.package, r.ubuntu, r.ubuntuAsOf]
+    const web = await json<Status & { findings: Stated[] }>('/vulns/minions/web-01')
+    expect(web.ubuntu).toMatchObject({ lookingUp: false })
+    expect(web.findings.filter((f) => f.id === pending).map(of)).toEqual([['linux', 'pending', null], ['linux', 'pending', null]])
+    expect(web.findings.filter((f) => f.id === host.fixable).map(of)).toEqual([['openssl', null, null]])
+    const byId = async () => (await json<{ minions: Stated[] }>(`/vulns/by-id/${pending}`)).minions.map((m) => [m.minion, ...of(m)])
+    expect(await byId()).toEqual([
+      ['old-01', 'linux-hwe-6.11', 'ignored', null],
+      ['web-01', 'linux', 'pending', null],
+      ['web-01', 'linux', 'pending', null],
+    ])
+    // no column in the export, and no change to what its filters match
+    const csv = (await (await get('/vulns/export?fix=0')).text()).trim().split('\r\n')
+    expect(csv[0].endsWith(',inventory_at,kernel')).toBe(true)
+    expect(csv.slice(1).filter((l) => l.includes(pending.replace('UBUNTU-', '')))).toHaveLength(2)
+
+    // when they can't be read again, each says from when it is
+    now += 13 * 3600_000
+    vex.answer = async () => new Response('', { status: 429 })
+    await get('/vulns/minions/web-01')
+    await get.svc.get()
+    await get.svc.lookup
+    const at = new Date(NOW).toISOString()
+    expect((await json<Status>('/vulns')).ubuntu).toEqual({ lookingUp: false, progress: null, failed: 62, error: 'vex.test answered 429' })
+    expect(await listed()).toEqual({ ...all, [ignored]: ['ignored', at], [host.deferred]: ['deferred', at] })
+    expect((await byId())[1]).toEqual(['web-01', 'linux', 'pending', at])
+  })
+
   it('counts the distinct CVEs and the findings, in the whole report and on each minion', async () => {
     const host = patchedUbuntu()
     const alma = inventory('almalinux\t9.6\t9.6 (Sage Margay)', 'openssl\t3.2.2-6.el9\topenssl', 'glibc\t2.34-168.el9\tglibc')
     const records = {
       ...host.records,
       // one advisory for two CVEs, the first also in the Ubuntu kernels, and one that names none
-      'ALSA-2026:1001': { id: 'ALSA-2026:1001', summary: 'Important: openssl security update', upstream: ['CVE-2026-40001', 'CVE-2026-70001'] },
+      'ALSA-2026:1001': { id: 'ALSA-2026:1001', summary: 'Important: openssl security update', upstream: ['CVE-2012-4542', 'CVE-2026-70001'] },
       'ALSA-2026:1002': { id: 'ALSA-2026:1002', summary: 'Moderate: glibc bug fix update' },
     }
     let visible: Set<string> | null = null
@@ -1163,8 +1741,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const all = await get('/vulns')
     expect(all.status).toBe(200)
     expect(all.body.vulns).toEqual([
-      { id: 'DEBIAN-CVE-2024-1', cves: ['CVE-2024-1'], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], kernel: null, minions: 1, fixable: 1, dueAt: null, overdue: 0 },
-      { id: 'DEBIAN-CVE-2024-2', cves: ['CVE-2024-2'], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], kernel: null, minions: 2, fixable: 0, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-1', cves: ['CVE-2024-1'], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], kernel: null, minions: 1, fixable: 1, ubuntu: null, ubuntuAsOf: null, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-2', cves: ['CVE-2024-2'], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], kernel: null, minions: 2, fixable: 0, ubuntu: null, ubuntuAsOf: null, dueAt: null, overdue: 0 },
     ])
     expect((all.body.minions as { minion: string; counts: object }[]).map((m) => [m.minion, m.counts])).toEqual([
       ['db', { critical: 0, high: 0, medium: 0, low: 1, unknown: 0, fixable: 0, inactive: 0 }],

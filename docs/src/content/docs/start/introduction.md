@@ -28,4 +28,4 @@ Every request from a user is checked against their [role](/salt-shaker/reference
 - **Salt 3006 or newer** on the master, with salt-api (`rest_cherrypy`).
 - Docker, or Node.js 26 to run the server bundle yourself.
 - SQLite (built in) or PostgreSQL for the server's database.
-- For the [vulnerability check](/salt-shaker/guide/vulnerabilities/), outbound HTTPS from the server to `api.osv.dev` (or a mirror).
+- For the [vulnerability check](/salt-shaker/guide/vulnerabilities/), outbound HTTPS from the server to `api.osv.dev` (or a mirror), and with Ubuntu minions to `raw.githubusercontent.com` for [Ubuntu's own status](/salt-shaker/guide/vulnerabilities/#ubuntus-own-status) of what has no fix (optional).

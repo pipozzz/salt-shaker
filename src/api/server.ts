@@ -5,6 +5,7 @@ import type { ResolvedStep, RunbookInput } from '../lib/runbook'
 import type { KnownErrorId } from '../lib/known-errors'
 import type { FalcoPriority } from '../lib/integrity'
 import type { Fix, KernelUse } from '../lib/kernel'
+import type { UbuntuStatus } from '../lib/ubuntu'
 import { streamEvents } from './sse'
 import { SaltError, type Grains, type Lowstate, type SaltEvent, type Session, type Transport } from './types'
 
@@ -970,6 +971,12 @@ export interface VulnStatus {
   /** OSV.dev couldn't be reached; the report comes from what was cached */
   error: string | null
   unchecked: number
+  /**
+   * The lookup of Ubuntu's own statuses, which the report doesn't wait for: whether it's running, and
+   * how many CVEs couldn't be read and why, or 0 with an error when it stopped before it was done. Null
+   * when the server has it turned off.
+   */
+  ubuntu: { lookingUp: boolean; progress: { done: number; total: number } | null; failed: number; error: string | null } | null
   /** days to fix in once a fix is out, by severity; empty when fix deadlines are off */
   deadlines: Partial<Record<Severity, number>>
 }
@@ -1017,6 +1024,9 @@ export interface VulnSummary extends Vuln {
   minions: number
   /** minions where a fixed version can be installed */
   fixable: number
+  /** Ubuntu's own status when all its findings without a fix there share it; null when there are none */
+  ubuntu: UbuntuStatus | 'differs' | null
+  ubuntuAsOf: string | null
   /** the earliest fix deadline among its minions, and on how many it has passed */
   dueAt: string | null
   overdue: number
@@ -1029,6 +1039,10 @@ export interface VulnFinding extends Vuln {
   fixed: string | null
   /** whether the package is the running kernel, another one or none; null for everything else */
   kernel: KernelUse | null
+  /** Ubuntu's own status, without a fix on one of its releases; null for every other */
+  ubuntu: UbuntuStatus | null
+  /** when that was read, if it couldn't be read again for too long */
+  ubuntuAsOf: string | null
   /** the fix deadline, when its severity has one and a fix is out */
   dueAt: string | null
 }
@@ -1040,6 +1054,8 @@ export interface VulnAffected {
   binaries: string[]
   fixed: string | null
   kernel: KernelUse | null
+  ubuntu: UbuntuStatus | null
+  ubuntuAsOf: string | null
   dueAt: string | null
 }
 

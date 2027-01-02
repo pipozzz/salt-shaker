@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+**Vulnerabilities**
+
+- **Less to download for packages with thousands of matches**: when one package matches thousands of vulnerabilities, as an Ubuntu kernel does, the server now gets the whole list from OSV.dev as ids. Before, everything after the first 1,000 came as full records, about 77 MB for every 150, each time the package was checked. The list for Ubuntu's `linux` 7.0.0-48.48 (2,964 matches) is now three requests and 217 KB. The details of each vulnerability are still downloaded the first time it turns up, then cached.
+
+**Upgrading**
+
+- No database migrations.
+- For packages with more than 1,000 matches, the details of some vulnerabilities are downloaded once more after upgrading.
+
 ## 1.56.0
 
 **Integrity**

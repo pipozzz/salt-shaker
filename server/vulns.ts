@@ -1,7 +1,11 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, like, sql } from 'drizzle-orm'
 import { INVENTORY_MARKER } from '../src/lib/inventory'
+import { actionable, type KernelUse } from '../src/lib/kernel'
 import { compareVersions } from '../src/lib/pkgversion'
+import type { UbuntuStatus } from '../src/lib/ubuntu'
 import type { Db, Schema } from './db'
+import { kernelsOf, runningKernel } from './kernel'
+import { codenameOf, cveOf, ubuntuStatus, UbuntuVexError, type UbuntuVexClient } from './ubuntu-status'
 import { sees, type Visible } from './visible'
 
 /*
@@ -24,6 +28,8 @@ export interface Package {
 export interface Inventory {
   os: { id: string; versionId: string; version: string }
   ecosystem: string | null
+  /** the running kernel's release (uname -r); null in scans from before the script printed it */
+  kernel: string | null
   packages: Package[]
 }
 
@@ -31,10 +37,12 @@ export interface Inventory {
 export function parseInventory(out: unknown): Inventory | null {
   if (typeof out !== 'string') return null
   let os: Inventory['os'] | null = null
+  let kernel: string | null = null
   const pkgs = new Map<string, Package>()
   for (const line of out.split('\n')) {
     const f = line.replace(/\r$/, '').split('\t')
     if (f[0] === 'os' && !os) os = { id: f[1] ?? '', versionId: f[2] ?? '', version: f[3] ?? '' }
+    else if (f[0] === 'kernel') kernel ??= f[1]?.trim() || null
     else if (f[0] === 'pkg' && f[1] && f[2]) {
       const key = `${f[1]}\0${f[2]}`
       const p = pkgs.get(key) ?? { name: f[1], version: f[2], binaries: [] }
@@ -43,7 +51,7 @@ export function parseInventory(out: unknown): Inventory | null {
     }
   }
   if (!os) return null
-  return { os, ecosystem: ecosystemFor(os.id, os.versionId, os.version), packages: [...pkgs.values()] }
+  return { os, ecosystem: ecosystemFor(os.id, os.versionId, os.version), kernel, packages: [...pkgs.values()] }
 }
 
 /** The OSV ecosystem of a distribution release, from /etc/os-release; null if OSV doesn't cover it. */
@@ -122,12 +130,18 @@ interface OsvRecord {
 
 const DISTRO_RATING: Record<string, Severity> = { critical: 'critical', important: 'high', high: 'high', moderate: 'medium', medium: 'medium', low: 'low', negligible: 'low', unimportant: 'low' }
 
-/** Bumped when vulnInfo() changes, so cached records are read from OSV.dev again. */
+/** Bumped when vulnInfo() needs something the cached records lack, so they're read from OSV.dev again. */
 const INFO_VERSION = 1
+
+/** The CVE ids a record names or, when it names none, the one in its own id, as in UBUNTU-CVE-2024-2511. */
+function cvesOf(named: string[], id: string): string[] {
+  const inId = id.match(/-(CVE-\d+-\d+)$/)?.[1]
+  return named.length || !inId ? named : [inId]
+}
 
 /** The parts of an OSV record we keep, with one severity for it. */
 export function vulnInfo(r: OsvRecord): VulnInfo {
-  const cves = [...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))]
+  const cves = cvesOf([...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))], r.id)
   const vector = r.severity?.find((s) => s.type === 'CVSS_V3')?.score
   const score = vector ? cvss3Score(vector) : null
   // the distribution's own rating first: it accounts for how the package is built and used there
@@ -166,7 +180,7 @@ export interface OsvQuery {
   version: string
 }
 
-type Fetch = (url: string, init?: RequestInit) => Promise<Response>
+export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
 /** The bits of the OSV.dev API we use. */
 export class OsvClient {
@@ -183,21 +197,23 @@ export class OsvClient {
 
   /** The vulnerabilities affecting each package version, in the order asked. */
   async query(queries: OsvQuery[]): Promise<OsvRef[][]> {
-    const out: OsvRef[][] = []
+    const out: OsvRef[][] = queries.map(() => [])
     for (let i = 0; i < queries.length; i += 1000) {
-      const chunk = queries.slice(i, i + 1000)
-      const body = { queries: chunk.map((q) => ({ package: { name: q.name, ecosystem: q.ecosystem }, version: q.version })) }
-      const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
-      for (const [j, r] of res.results.entries()) {
-        const refs = [...(r.vulns ?? [])]
-        // a package with very many vulnerabilities is paged; the rest comes from the single query
-        let token = r.next_page_token
-        while (token) {
-          const more = await this.post<{ vulns?: { id: string; modified?: string }[]; next_page_token?: string }>('/v1/query', { ...body.queries[j], page_token: token })
-          refs.push(...(more.vulns ?? []).map((v) => ({ id: v.id, modified: v.modified ?? '' })))
-          token = more.next_page_token
+      let ask: { at: number; page_token?: string }[] = queries.slice(i, i + 1000).map((_, j) => ({ at: i + j }))
+      while (ask.length) {
+        const body = { queries: ask.map(({ at, page_token }) => ({ package: { name: queries[at].name, ecosystem: queries[at].ecosystem }, version: queries[at].version, page_token })) }
+        const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
+        // a missing answer isn't "no vulnerabilities", and would be cached as that
+        if (res.results.length !== ask.length) throw new Error(`OSV.dev answered for ${res.results.length} of ${ask.length} packages`)
+        // a package with very many vulnerabilities is paged: ask again for just those. Not from
+        // /v1/query, which answers with the full records instead of their ids
+        const more: typeof ask = []
+        for (const [j, r] of res.results.entries()) {
+          const { at } = ask[j]
+          out[at].push(...(r.vulns ?? []))
+          if (r.next_page_token) more.push({ at, page_token: r.next_page_token })
         }
-        out.push(refs)
+        ask = more
       }
     }
     return out
@@ -217,6 +233,15 @@ export interface Finding {
   binaries: string[]
   /** the first version with the fix, when there is one */
   fixed: string | null
+  /**
+   * Whether the package is the running kernel, another one or none; null for everything else. For
+   * another one it's about this vulnerability: `unmatched` when the running kernel may have it too.
+   */
+  kernel: KernelUse | null
+  /** what Ubuntu itself says about a finding without a fix on one of its releases; null for every other, and when that's turned off */
+  ubuntu: UbuntuStatus | null
+  /** when that was read, if it's older than it should be because it couldn't be read again yet */
+  ubuntuAsOf: Date | null
 }
 
 export interface MinionVulns {
@@ -226,6 +251,14 @@ export interface MinionVulns {
   /** e.g. "debian 12" */
   os: string | null
   ecosystem: string | null
+  /**
+   * The running kernel's release; whether an installed package provides it, and whether its own
+   * vulnerabilities are among the findings (see runningKernel). Null when the scan doesn't tell, and
+   * the last two also on systems whose kernels aren't told apart.
+   */
+  kernel: string | null
+  kernelInstalled: boolean | null
+  kernelChecked: boolean | null
   packages: number
   /** why the minion has no results: the scan failed or OSV doesn't cover its OS */
   error: string | null
@@ -288,7 +321,7 @@ export function withoutAccepted(report: VulnReport, accepted: Map<string, Accept
 
 export type VulnTotals = Record<Severity, number> & { fixable: number; minions: number; affected: number }
 
-/** Distinct vulnerabilities by severity and with a fix, and how many scanned minions have any. */
+/** Distinct vulnerabilities by severity and with a fix to install, and how many scanned minions have any. */
 export function vulnTotals(report: VulnReport): VulnTotals {
   const seen = new Map<string, Severity>()
   const fixable = new Set<string>()
@@ -300,7 +333,7 @@ export function vulnTotals(report: VulnReport): VulnTotals {
     if (m.findings.length) affected++
     for (const f of m.findings) {
       seen.set(f.vuln.id, f.vuln.severity)
-      if (f.fixed) fixable.add(f.vuln.id)
+      if (actionable(f)) fixable.add(f.vuln.id)
     }
   }
   const t = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0, fixable: fixable.size, minions, affected }
@@ -324,7 +357,23 @@ export interface VulnReport {
   error: string | null
   /** package versions OSV.dev was never asked about (it couldn't be reached) */
   unchecked: number
+  /** the lookup of Ubuntu's own statuses; null when it's turned off */
+  ubuntu: UbuntuLookup | null
 }
+
+/** How far Ubuntu's statuses are. Never in the report's `error`: without them it's as complete as with them. */
+export interface UbuntuLookup {
+  /** they're being looked up, and the report is saved once more with what comes */
+  lookingUp: boolean
+  /** CVEs whose status couldn't be read, and why; their findings keep the last one known. 0 with an error when nobody counted them */
+  failed: number
+  error: string | null
+}
+
+type UbuntuRow = Schema['ubuntuStatus']['$inferSelect']
+/** A source package in a release, for which a CVE's file has a status. */
+type UbuntuPackage = Pick<UbuntuRow, 'release' | 'package'>
+const ubuntuKey = (cve: string, { release, package: name }: UbuntuPackage) => `${cve}|${release}|${name}`
 
 /** A minion's inventory job return, without the (large) output. */
 export interface ScanRef {
@@ -424,6 +473,8 @@ export interface VulnServiceOptions {
   builds?: boolean
   /** days to fix a vulnerability in once its fix is out, by severity */
   fixDeadlines?: FixDeadlines
+  /** where Ubuntu's own statuses are read; without it they're neither looked up nor shown */
+  ubuntu?: UbuntuVexClient | null
 }
 
 /**
@@ -442,6 +493,7 @@ export class VulnService {
   private now: () => number
   private builds: boolean
   readonly fixDeadlines: FixDeadlines
+  private ubuntu: UbuntuVexClient | null
   /** parsed inventories by `jid|minion`, so a rebuild only reads new ones */
   private parsed = new Map<string, Parsed>()
 
@@ -458,6 +510,7 @@ export class VulnService {
     this.now = opts.now ?? Date.now
     this.builds = opts.builds ?? true
     this.fixDeadlines = opts.fixDeadlines ?? {}
+    this.ubuntu = opts.ubuntu ?? null
   }
 
   private watching: ReturnType<typeof setInterval> | null = null
@@ -550,16 +603,17 @@ export class VulnService {
     const [got, accepted] = await Promise.all([this.current(waitMs, stale), this.accepted()])
     if (!got.report) return { ...got, all: null, accepted }
     // the filtered report and its totals are reused until the report or the acceptances change
-    const key = `${+got.report.builtAt}|${[...accepted.keys()].sort().join(',')}`
-    if (this.view?.key !== key || this.view.source !== got.report) {
+    const key = [...accepted.keys()].sort().join(',')
+    let view = this.view
+    if (view?.key !== key || view.source !== got.report) {
       const report = withoutAccepted(got.report, accepted)
-      this.view = { key, source: got.report, report, totals: vulnTotals(report) }
+      this.view = view = { key, source: got.report, report, totals: vulnTotals(report) }
     }
     // the daily totals are written where the report is built
-    if (this.builds) await this.record(this.view.report, this.view.totals).catch((e) => console.warn('vulns: recording the daily totals failed', e))
+    if (this.builds) await this.record(view.report, view.totals).catch((e) => console.warn('vulns: recording the daily totals failed', e))
     // and so is since when each fix is out, accepted vulnerabilities included: their clock keeps running
     if (this.builds) await this.track(got.report).catch((e) => console.warn('vulns: tracking fixes failed', e))
-    return { ...got, all: got.report, report: this.view.report, accepted }
+    return { ...got, all: got.report, report: view.report, accepted }
   }
 
   private view: { key: string; source: VulnReport; report: VulnReport; totals: VulnTotals } | null = null
@@ -583,8 +637,9 @@ export class VulnService {
   /**
    * Keeps vuln_fix in step with the report: a fixable vulnerability seen on a minion for the first
    * time starts its clock, one a successful scan no longer finds there (upgraded, or the fix
-   * withdrawn) stops it, and so does a minion dropping out of the report. A failed scan changes
-   * nothing, nor does a report built while OSV.dev couldn't be reached.
+   * withdrawn, or only in a kernel that no longer runs) stops it, and so does a minion dropping out of
+   * the report. A failed scan changes nothing, nor does a report built while OSV.dev couldn't be
+   * reached.
    */
   private async track(report: VulnReport) {
     if (report.error || report === this.tracked) return
@@ -601,7 +656,7 @@ export class VulnService {
       scanned.add(m.minion)
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        if (!f.fixed || want.has(k)) continue
+        if (!actionable(f) || want.has(k)) continue
         want.add(k)
         if (!have.has(k)) added.push({ vulnId: f.vuln.id, minion: m.minion, since })
       }
@@ -644,7 +699,7 @@ export class VulnService {
     for (const m of report.minions) {
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        const row = f.fixed ? fixes.get(k) : undefined
+        const row = actionable(f) ? fixes.get(k) : undefined
         const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
         if (due) out.set(k, due)
       }
@@ -682,7 +737,7 @@ export class VulnService {
       if (m.error) continue
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        const row = f.fixed && !seen.has(k) ? fixes.get(k) : undefined
+        const row = actionable(f) && !seen.has(k) ? fixes.get(k) : undefined
         const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
         if (!row || !due) continue
         seen.add(k)
@@ -725,14 +780,26 @@ export class VulnService {
     if (!inv) return null
     const byPkg = new Map<string, Finding[]>()
     for (const f of m.findings) byPkg.set(`${f.package}\0${f.version}`, [...(byPkg.get(`${f.package}\0${f.version}`) ?? []), f])
+    // another kernel has one label here, and counts when any of its findings does: also of the accepted
+    // ones, which are left out of the numbers only
+    const kernels = m.kernelChecked === null ? null : kernelsOf(inv)
+    const labels = new Map<string, KernelUse | null>()
+    for (const f of got.all?.minions.find((x) => x.minion === minion)?.findings ?? []) {
+      const at = `${f.package}\0${f.version}`
+      if (labels.get(at) !== 'unmatched') labels.set(at, f.kernel)
+    }
+    const label = (p: Package): KernelUse | null => {
+      const use = kernels?.of(p) ?? null
+      return use === 'other' ? (labels.get(`${p.name}\0${p.version}`) ?? (m.kernelChecked ? 'not-running' : 'unmatched')) : use
+    }
     const packages = inv.packages
       .map((p) => {
         const found = byPkg.get(`${p.name}\0${p.version}`) ?? []
         const worst = found.reduce<Severity | null>((w, f) => (!w || SEVERITIES.indexOf(f.vuln.severity) < SEVERITIES.indexOf(w) ? f.vuln.severity : w), null)
-        return { name: p.name, version: p.version, binaries: [...p.binaries].sort(), vulns: found.length, fixable: found.filter((f) => f.fixed).length, worst }
+        return { name: p.name, version: p.version, binaries: [...p.binaries].sort(), kernel: label(p), vulns: found.length, fixable: found.filter(actionable).length, worst }
       })
       .sort((a, b) => a.name.localeCompare(b.name))
-    return { updating: got.updating, minion: m.minion, os: m.os, scannedAt: m.scannedAt, packages }
+    return { updating: got.updating, minion: m.minion, os: m.os, kernelChecked: m.kernelChecked, scannedAt: m.scannedAt, packages }
   }
 
   async packages(q: string, limit = 200, visible: Visible = null) {
@@ -808,33 +875,61 @@ export class VulnService {
       const [row] = await this.db.select().from(this.schema.vulnReport).where(eq(this.schema.vulnReport.id, 'current'))
       if (!row || this.report) return
       // shown until this server has built its own, which also reads the inventories it leaves out
-      this.report = { key: `restored:${row.key}`, ...unpackReport(row.data) }
+      this.report = this.settled({ key: `restored:${row.key}`, ...unpackReport(row.data, !!this.ubuntu) })
     })().catch((e) => console.warn('vulns: reading the saved report failed', e))
     return this.restored
   }
 
-  private async save(report: VulnReport & { key: string }) {
+  private saving: Promise<unknown> = Promise.resolve()
+
+  /**
+   * One at a time: a report with its statuses is saved while the next one may be, and the newer has to
+   * stay. They're large, so each is only packed when it's its turn. `at` is the row's time, which
+   * tells the instances that only show it that there's another one.
+   */
+  private save(report: VulnReport & { key: string }, at = report.builtAt) {
     const t = this.schema.vulnReport
-    const row = { id: 'current', key: report.key, builtAt: report.builtAt, data: packReport(report) }
-    await this.db.insert(t).values(row).onConflictDoUpdate({ target: t.id, set: row })
+    const saved = this.saving.then(async () => {
+      // packing and writing it both take a while with many minions: let other requests in between
+      await yieldToLoop()
+      const row = { id: 'current', key: report.key, builtAt: at, data: packReport(report) }
+      await yieldToLoop()
+      await this.db.insert(t).values(row).onConflictDoUpdate({ target: t.id, set: row })
+    })
+    this.saving = saved.catch(() => undefined)
+    return saved
+  }
+
+  /**
+   * A saved report says that Ubuntu's statuses are being looked up until whoever looks them up saves it
+   * again. When that server stopped and didn't come back, nobody does, and the page would wait for ever.
+   */
+  private settled<T extends VulnReport>(report: T): T {
+    if (!report.ubuntu?.lookingUp || this.now() - +report.builtAt <= LOOKUP_MS) return report
+    return { ...report, ubuntu: { ...report.ubuntu, lookingUp: false, error: 'the lookup stopped before it was done' } }
   }
 
   private saved: { at: number; key: string | null } = { at: 0, key: null }
+  /** the time of the saved row that `report` is from, which is later than its own once Ubuntu's statuses are in it */
+  private savedAt: number | null = null
 
-  /** On an instance that doesn't build: the report a worker saved, read again when a newer one is there. */
+  /** On an instance that doesn't build: the report a worker saved, read again when another one is there. */
   private async reload() {
     if (this.now() - this.saved.at < SCANS_TTL_MS) return
     const t = this.schema.vulnReport
     const [head] = await this.db.select({ key: t.key, builtAt: t.builtAt }).from(t).where(eq(t.id, 'current'))
     this.saved = { at: this.now(), key: head?.key ?? null }
-    if (!head || (this.report && +this.report.builtAt === +head.builtAt)) return
+    if (!head || this.savedAt === +head.builtAt) return
     const [row] = await this.db.select().from(t).where(eq(t.id, 'current'))
-    if (row) this.report = { key: `saved:${row.key}`, ...unpackReport(row.data) }
+    if (!row) return
+    this.report = { key: `saved:${row.key}`, ...unpackReport(row.data, !!this.ubuntu) }
+    this.savedAt = +row.builtAt
   }
 
   private async current(waitMs: number, stale = false): Promise<{ report: VulnReport | null; updating: boolean }> {
     if (!this.builds) {
       const [scans] = await Promise.all([this.scans(), this.reload()])
+      if (this.report) this.report = this.settled(this.report)
       // newer inventories than the saved report covers: a worker is building the next one
       return { report: this.report, updating: scans.map((s) => `${s.minion}:${s.jid}`).sort().join(',') !== (this.saved.key ?? '') }
     }
@@ -927,7 +1022,8 @@ export class VulnService {
       const have = new Set<string>()
       for (const r of rows) {
         const data = JSON.parse(r.data) as VulnInfo & { v?: number }
-        infos.set(r.id, data)
+        // cached before CVEs were read from ids
+        infos.set(r.id, { ...data, cves: cvesOf(data.cves, r.id) })
         if (r.modified === refs.get(r.id) && data.v === INFO_VERSION) have.add(r.id)
       }
       for (const id of c) if (!have.has(id)) missing.push(id)
@@ -950,6 +1046,23 @@ export class VulnService {
       if (failures.length && !error) error = `Couldn't fetch ${failures.length} of ${missing.length} vulnerability records from OSV.dev: ${failures[0]}`
     }
 
+    // the vulnerabilities listed for a running kernel, which many minions have in common
+    const listed = new Map<string, Set<string>>()
+    const answer = (eco: string, p: Package) => {
+      const k = `${eco}|${p.name}|${p.version}`
+      const refs = known.get(k)
+      if (refs && !listed.has(k)) listed.set(k, new Set(refs.flatMap((r) => (infos.has(r.id) ? [r.id] : []))))
+      return listed.get(k)
+    }
+
+    // the latest version that anything is fixed in, for the packages that a running kernel comes from
+    const newest = new Map<string, string | undefined>()
+    const newestFix = (eco: string, name: string) => {
+      const k = `${eco}|${name}`
+      if (!newest.has(k)) newest.set(k, [...infos.values()].reduce<string | undefined>((max, { fixed: { [k]: v } }) => (v && (!max || compareVersions(eco, v, max) > 0) ? v : max), undefined))
+      return newest.get(k)
+    }
+
     let unchecked = 0
     const minions: MinionVulns[] = []
     for (const [n, { scan, inventory, error: scanError }] of inventories.entries()) {
@@ -957,10 +1070,22 @@ export class VulnService {
       minions.push(matchMinion(scan, inventory, scanError))
     }
     function matchMinion(scan: ScanRef, inventory: Inventory | null, scanError: string | null): MinionVulns {
-      const base = { minion: scan.minion, jid: scan.jid, scannedAt: scan.startedAt, os: inventory ? `${inventory.os.id} ${inventory.os.versionId}`.trim() : null, ecosystem: inventory?.ecosystem ?? null, packages: inventory?.packages.length ?? 0 }
+      const eco = inventory?.ecosystem ?? null
+      const kernels = inventory && eco ? kernelsOf(inventory) : null
+      const running = kernels && runningKernel(eco!, kernels.running, (p) => answer(eco!, p), (name) => newestFix(eco!, name))
+      const base = {
+        minion: scan.minion,
+        jid: scan.jid,
+        scannedAt: scan.startedAt,
+        os: inventory ? `${inventory.os.id} ${inventory.os.versionId}`.trim() : null,
+        ecosystem: eco,
+        kernel: inventory?.kernel ?? null,
+        kernelInstalled: kernels && kernels.running.length > 0,
+        kernelChecked: running && running.checked,
+        packages: inventory?.packages.length ?? 0,
+      }
       if (!inventory) return { ...base, error: scanError, findings: [] }
-      if (!inventory.ecosystem) return { ...base, error: `OSV.dev has no vulnerability data for ${base.os || 'this OS'}`, findings: [] }
-      const eco = inventory.ecosystem
+      if (!eco) return { ...base, error: `OSV.dev has no vulnerability data for ${base.os || 'this OS'}`, findings: [] }
       const findings: Finding[] = []
       for (const p of inventory.packages) {
         const list = known.get(`${eco}|${p.name}|${p.version}`)
@@ -968,63 +1093,276 @@ export class VulnService {
           unchecked++
           continue
         }
+        const use = kernels?.of(p) ?? null
         for (const ref of list) {
           const vuln = infos.get(ref.id)
           if (!vuln) continue
-          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null })
+          const kernel = use === 'other' ? (running!.settles(vuln) ? 'not-running' : 'unmatched') : use
+          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null, kernel, ubuntu: null, ubuntuAsOf: null })
         }
       }
       return { ...base, error: null, findings }
     }
 
-    const report = { key, builtAt: new Date(this.now()), minions, error, unchecked }
-    this.report = report
-    await this.save(report).catch((e) => console.warn('vulns: saving the report failed', e))
-    return report
+    const report = { key, builtAt: new Date(this.now()), minions, error, unchecked, ubuntu: null }
+    const statuses = this.ubuntu && (await this.ubuntuStatuses(report, new Map(inventories.map((i) => [i.scan.minion, i.inventory && codenameOf(i.inventory.os.version)]))))
+    this.report = statuses?.report ?? report
+    // both are made anew for this one, and would keep the one before in memory while this one is saved
+    this.view = null
+    this.tracked = null
+    await this.save(this.report).catch((e) => console.warn('vulns: saving the report failed', e))
+    // nothing waits for it: what's asked for the report gets this one, and a scheduled scan its summary
+    statuses?.lookUp()
+    return this.report
+  }
+
+  /** the lookup of Ubuntu's statuses, settled when none is running */
+  lookup: Promise<void> = Promise.resolve()
+  ubuntuProgress: { done: number; total: number } | null = null
+
+  /**
+   * Puts Ubuntu's own status on every finding without a fix, as far as it's known, and returns a
+   * way to look up the rest: what's missing, or older than an answer of OSV.dev is trusted. `releases`
+   * has each minion's codename.
+   */
+  private async ubuntuStatuses(report: VulnReport & { key: string }, releases: Map<string, string | null>) {
+    const at = this.now()
+    const isOld = (r: UbuntuRow) => at - +r.fetchedAt > this.packageTtlMs
+    /** What to ask about a finding; null when it isn't one of these, or nothing tells its release or CVE. */
+    const askFor = (m: MinionVulns, f: Finding) => {
+      const [release, cve] = [releases.get(m.minion), cveOf(f.vuln)]
+      return release && cve ? { cve, of: { release, package: f.package } } : null
+    }
+    const isUbuntu = (m: MinionVulns) => !!m.ecosystem?.startsWith('Ubuntu:')
+
+    // one file per CVE, whatever releases and packages it's in
+    const wanted = new Map<string, Map<string, UbuntuPackage>>()
+    for (const [n, m] of report.minions.entries()) {
+      if (n % 50 === 49) await yieldToLoop()
+      if (!isUbuntu(m)) continue
+      for (const f of m.findings) {
+        const ask = f.fixed ? null : askFor(m, f)
+        if (ask) wanted.set(ask.cve, (wanted.get(ask.cve) ?? new Map()).set(ubuntuKey(ask.cve, ask.of), ask.of))
+      }
+    }
+    const read = async () => {
+      const t = this.schema.ubuntuStatus
+      const rows = new Map<string, UbuntuRow>()
+      for (const c of chunks([...wanted.keys()], 500)) {
+        for (const r of await this.db.select().from(t).where(inArray(t.cve, c))) rows.set(ubuntuKey(r.cve, r), r)
+        await yieldToLoop()
+      }
+      return rows
+    }
+    const due = (rows: Map<string, UbuntuRow>) => [...wanted].flatMap(([cve, of]) => ([...of.keys()].some((k) => !rows.has(k) || isOld(rows.get(k)!)) ? [cve] : []))
+    /**
+     * Sets the statuses from these rows; what isn't there is unknown, and an old one says from when it is.
+     * On the findings themselves: a kernel alone has thousands on each minion, and a second copy of a
+     * fleet's doesn't fit in memory.
+     */
+    const setStatuses = async (minions: MinionVulns[], rows: Map<string, UbuntuRow>) => {
+      for (const [n, m] of minions.entries()) {
+        if (n % 50 === 49) await yieldToLoop()
+        if (!isUbuntu(m)) continue
+        for (const f of m.findings) {
+          if (f.fixed) continue
+          const ask = askFor(m, f)
+          const row = ask && rows.get(ubuntuKey(ask.cve, ask.of))
+          f.ubuntu = (row?.status ?? 'unknown') as UbuntuStatus
+          f.ubuntuAsOf = row && f.ubuntu !== 'unknown' && isOld(row) ? row.fetchedAt : null
+        }
+      }
+    }
+
+    const known = await read()
+    await setStatuses(report.minions, known)
+    const missing = due(known).length
+    const ubuntu: UbuntuLookup = { lookingUp: missing > 0, failed: 0, error: null }
+
+    const lookUp = async () => {
+      // null once a newer report took its place, whose lookup goes on from what this one wrote. The round
+      // only asks for it: if it held on to the report, that would stay in memory next to the newer one
+      const current = () => (this.report?.ubuntu === ubuntu ? this.report : null)
+      if (!current()) return
+      let rows: Map<string, UbuntuRow> | null = null
+      let error: string | null = null
+      try {
+        rows = await read()
+        error = await this.fetchStatuses(due(rows), wanted, rows, () => !current())
+      } catch (e) {
+        // the database, as a file that can't be read throws nothing here
+        console.warn('vulns: keeping Ubuntu’s statuses failed', e)
+        error = "the server couldn't store them"
+      }
+      this.ubuntuProgress = null
+      const report = current()
+      if (!report) return
+      if (rows) await setStatuses(report.minions, rows)
+      if (!current()) return
+      // a new object, which get() goes by, from the same check of OSV.dev; only the saved row has a later time
+      const done = { ...report, ubuntu: { lookingUp: false, failed: rows ? due(rows).length : missing, error } }
+      this.report = done
+      await this.save(done, new Date(Math.max(this.now(), +done.builtAt + 1))).catch((e) => console.warn('vulns: saving the report with Ubuntu’s statuses failed', e))
+    }
+    return {
+      report: { ...report, ubuntu },
+      /** One round at a time; the one before ends soon, as its report is no longer the latest. */
+      lookUp: () => {
+        if (missing) this.lookup = this.lookup.then(lookUp).catch((e) => console.warn('vulns: looking up Ubuntu’s statuses failed', e))
+      },
+    }
+  }
+
+  /**
+   * Reads the files of these CVEs and writes each one's statuses to the table and `rows` as it comes.
+   * Says why the first that couldn't be read couldn't, or what ended it.
+   */
+  private async fetchStatuses(cves: string[], wanted: Map<string, Map<string, UbuntuPackage>>, rows: Map<string, UbuntuRow>, over: () => boolean) {
+    const t = this.schema.ubuntuStatus
+    const ubuntu = this.ubuntu!
+    const AT_ONCE = 8
+    let error: string | null = null
+    // Many sites let the server reach OSV.dev only, and a firewall that drops the rest has each request
+    // wait for its timeout, for thousands of files. So when as many in a row fail as are sent at once,
+    // or the other side says that it's too much (429), the rest waits for the next report.
+    let failedInARow = 0
+    let refused = false
+    // The CVEs without a file, and whether the address has any. A few never have one, 12 of the 2,716 of an
+    // Ubuntu kernel. But a hundred and not one file means that they aren't there, so the rest isn't asked for.
+    const without: string[] = []
+    let found = false
+    const keep = async (now: UbuntuRow[]) => {
+      await this.db
+        .insert(t)
+        .values(now)
+        .onConflictDoUpdate({ target: [t.cve, t.release, t.package], set: { status: sql`excluded.status`, etag: sql`excluded.etag`, fetchedAt: sql`excluded.fetched_at` } })
+      for (const r of now) rows.set(ubuntuKey(r.cve, r), r)
+    }
+    const progress = { done: 0, total: cves.length }
+    this.ubuntuProgress = progress
+    await pool(cves, AT_ONCE, async (cve) => {
+      if (refused || failedInARow >= AT_ONCE || (!found && without.length >= 100) || over()) return
+      const want = [...wanted.get(cve)!]
+      const have = want.map(([k]) => rows.get(k))
+      // "unchanged" only helps when that file's status is known for every release and package wanted now
+      const etag = have.every((r) => r?.etag && r.etag === have[0]!.etag) ? have[0]!.etag : null
+      let now: UbuntuRow[] = []
+      try {
+        const got = await ubuntu.file(cve, etag)
+        failedInARow = 0
+        if (got) {
+          found = true
+          const fetchedAt = new Date(this.now())
+          now = want.map(([, of], i) => (got === 'unchanged' ? { ...have[i]!, fetchedAt } : { cve, ...of, status: ubuntuStatus(got.file, of.release, of.package), etag: got.etag, fetchedAt }))
+        } else without.push(cve)
+      } catch (e) {
+        failedInARow++
+        // it came, but something in it isn't as it should be
+        const why = e instanceof UbuntuVexError ? e.message : `${ubuntu.host} sent a file about ${cve} that the server can't read`
+        // what ended it says more than one that failed before
+        if (e instanceof UbuntuVexError && e.refused) [refused, error] = [true, why]
+        else error ??= why
+      }
+      if (now.length) await keep(now)
+      progress.done++
+      // a file is over a megabyte to parse
+      await yieldToLoop()
+    })
+    // Ubuntu has nothing about those, unless the address has none of the files: then it's a wrong one, or
+    // they moved, and that says nothing about a CVE
+    if (found) {
+      const fetchedAt = new Date(this.now())
+      const none = without.flatMap((cve) => [...wanted.get(cve)!.values()].map((of) => ({ cve, ...of, status: 'unknown', etag: null, fetchedAt })))
+      for (const c of chunks(none, 200)) {
+        await keep(c)
+        await yieldToLoop()
+      }
+    } else if (without.length) error ??= `no file found at ${ubuntu.host}`
+    return error
   }
 }
 
 const SCANS_TTL_MS = 10_000
+/** longer than a lookup of Ubuntu's statuses takes: the first one is about 150 MB for a kernel, which needs 170 kbit/s to be done by then */
+const LOOKUP_MS = 2 * 3600_000
 
-/** The report as saved in the database: each vulnerability's details once, findings refer to them. */
+/**
+ * The report as saved in the database: each vulnerability's details once, findings refer to them. One
+ * minion at a time becomes text, as the rows of all their findings take more memory than the report.
+ */
 export function packReport(report: VulnReport): string {
   const vulns: Record<string, VulnInfo> = {}
-  const minions = report.minions.map(({ findings, ...m }) => ({
-    ...m,
-    findings: findings.map((f) => {
-      vulns[f.vuln.id] = f.vuln
-      return [f.vuln.id, f.package, f.version, f.binaries, f.fixed] as const
-    }),
-  }))
-  return JSON.stringify({ builtAt: report.builtAt, error: report.error, unchecked: report.unchecked, vulns, minions })
+  const row = (f: Finding) => {
+    vulns[f.vuln.id] = f.vuln
+    const { vuln: { id }, package: name, version, binaries, fixed, kernel, ubuntu, ubuntuAsOf } = f
+    if (ubuntuAsOf) return [id, name, version, binaries, fixed, kernel, ubuntu, +ubuntuAsOf]
+    return ubuntu ? [id, name, version, binaries, fixed, kernel, ubuntu] : [id, name, version, binaries, fixed, kernel]
+  }
+  let text = '{"minions":['
+  for (const [n, { findings, ...m }] of report.minions.entries()) text += (n ? ',' : '') + JSON.stringify({ ...m, findings: findings.map(row) })
+  const { builtAt, error, unchecked, ubuntu } = report
+  return `${text}],${JSON.stringify({ builtAt, error, unchecked, ubuntu, vulns }).slice(1)}`
 }
 
-export function unpackReport(data: string): VulnReport {
-  type Packed = { builtAt: string; error: string | null; unchecked: number; vulns: Record<string, VulnInfo>; minions: Array<Omit<MinionVulns, 'findings' | 'scannedAt'> & { scannedAt: string; findings: [string, string, string, string[], string | null][] }> }
+/** The saved report; without `statuses` it leaves out Ubuntu's, which the instance that saved it looked up. */
+export function unpackReport(data: string, statuses = true): VulnReport {
+  // what was saved before kernels were told apart has nothing about them, nor before there were statuses about those
+  type Kernels = Partial<Pick<MinionVulns, 'kernel' | 'kernelInstalled' | 'kernelChecked'>>
+  type PackedFinding = [id: string, pkg: string, version: string, binaries: string[], fixed: string | null, kernel?: KernelUse | null, ubuntu?: UbuntuStatus, ubuntuAsOf?: number]
+  type PackedMinion = Omit<MinionVulns, 'findings' | 'scannedAt' | keyof Kernels> & Kernels & { scannedAt: string; findings: PackedFinding[] }
+  type Packed = { builtAt: string; error: string | null; unchecked: number; ubuntu?: UbuntuLookup | null; vulns: Record<string, VulnInfo>; minions: PackedMinion[] }
   const p = JSON.parse(data) as Packed
   return {
     builtAt: new Date(p.builtAt),
     error: p.error,
     unchecked: p.unchecked,
+    ubuntu: (statuses && p.ubuntu) || null,
     minions: p.minions.map((m) => ({
       ...m,
+      kernel: m.kernel ?? null,
+      kernelInstalled: m.kernelInstalled ?? null,
+      kernelChecked: m.kernelChecked ?? null,
       scannedAt: new Date(m.scannedAt),
-      findings: m.findings.filter(([id]) => p.vulns[id]).map(([id, pkg, version, binaries, fixed]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed })),
+      findings: m.findings
+        .filter(([id]) => p.vulns[id])
+        .map(([id, pkg, version, binaries, fixed, kernel = null, ubuntu, asOf]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed, kernel, ubuntu: (statuses && ubuntu) || null, ubuntuAsOf: statuses && asOf ? new Date(asOf) : null })),
     })),
   }
 }
 
+/**
+ * A minion's vulnerabilities by severity, how many have a fix to install, and how many are only in
+ * kernels that aren't running; the rest have no fix yet.
+ */
 export function severityCounts(findings: Finding[]) {
   const counts = Object.fromEntries(SEVERITIES.map((s) => [s, 0])) as Record<Severity, number>
   const seen = new Set<string>()
-  let fixable = 0
+  // in any of the packages it's in, as the list of vulnerabilities counts it
+  const fixable = new Set<string>()
+  const elsewhere = new Set<string>()
   for (const f of findings) {
+    if (actionable(f)) fixable.add(f.vuln.id)
+    if (f.kernel !== 'not-running') elsewhere.add(f.vuln.id)
     if (seen.has(f.vuln.id)) continue
     seen.add(f.vuln.id)
     counts[f.vuln.severity]++
-    if (f.fixed) fixable++
   }
-  return { ...counts, fixable }
+  return { ...counts, fixable: fixable.size, inactive: seen.size - elsewhere.size }
+}
+
+/**
+ * The distinct CVEs on these minions, and the findings. A finding is one vulnerability in one package
+ * version on one minion, a row of the CSV export, so two installed kernels or two minions repeat a CVE.
+ * An advisory can cover several CVEs; a record that names none counts as one, by its own id.
+ */
+export function findingTotals(minions: Pick<MinionVulns, 'findings'>[]) {
+  const cves = new Set<string>()
+  let findings = 0
+  for (const m of minions) {
+    findings += m.findings.length
+    for (const { vuln } of m.findings) for (const id of vuln.cves.length ? vuln.cves : [vuln.id]) cves.add(id)
+  }
+  return { cves: cves.size, findings }
 }
 
 /** What a scheduled scan found on the minions that answered it: its notification and summary. */
@@ -1035,22 +1373,29 @@ export interface VulnScanSummary {
   affected: number
   critical: number
   high: number
-  /** critical and high vulnerabilities with a fixed version available */
+  /** critical and high vulnerabilities with a fixed version to install */
   fixable: number
+  /** critical and high ones only in kernels that aren't running, which are in none of the above */
+  inactive?: number
   noreturn: number
 }
 
 export function vulnScanSummary(report: VulnReport, jid: string, expected: number): VulnScanSummary {
   const mine = report.minions.filter((m) => m.jid === jid)
-  const serious = new Map<string, { severity: Severity; fixed: boolean }>()
+  const serious = new Map<string, { severity: Severity; fixable: boolean }>()
+  const inactive = new Set<string>()
   let affected = 0
   for (const m of mine) {
     let hit = false
     for (const f of m.findings) {
       if (f.vuln.severity !== 'critical' && f.vuln.severity !== 'high') continue
+      if (f.kernel === 'not-running') {
+        inactive.add(f.vuln.id)
+        continue
+      }
       hit = true
       const prev = serious.get(f.vuln.id)
-      serious.set(f.vuln.id, { severity: f.vuln.severity, fixed: !!prev?.fixed || !!f.fixed })
+      serious.set(f.vuln.id, { severity: f.vuln.severity, fixable: !!prev?.fixable || actionable(f) })
     }
     if (hit) affected++
   }
@@ -1061,7 +1406,8 @@ export function vulnScanSummary(report: VulnReport, jid: string, expected: numbe
     affected,
     critical: all.filter((v) => v.severity === 'critical').length,
     high: all.filter((v) => v.severity === 'high').length,
-    fixable: all.filter((v) => v.fixed).length,
+    fixable: all.filter((v) => v.fixable).length,
+    inactive: [...inactive].filter((id) => !serious.has(id)).length,
     noreturn: Math.max(0, expected - mine.length),
   }
 }

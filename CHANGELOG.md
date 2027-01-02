@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+**Vulnerabilities**
+
+- **What you can fix now, apart from what has no fix yet**: the Vulnerabilities page starts with **Fix available** and **No fix yet**, each with its critical and high counts, in place of **Critical**, **High** and **With a fix available**. With **Kernel not running**, below, they add up to every vulnerability found; one with a fix on only some of its minions counts as **Fix available**. The **Fix available** checkbox is now a choice that also has **No fix yet**, for the list and the CSV export (`fix=0`). Old links with `fix=1` keep working. See [Reading the results](https://pipozzz.github.io/salt-shaker/guide/vulnerabilities/#reading-the-results).
+- **Kernels that aren't running no longer count as fixable**: a scan now also asks each minion which kernel it runs (`uname -r`), and kernel packages on Ubuntu, Debian, AlmaLinux and Rocky Linux are labelled *running kernel*, *kernel not running*, *not a kernel* (headers, tools or `linux-libc-dev`) or *running kernel unchecked*. Vulnerabilities that are only in a kernel that isn't running, such as the one kept after an upgrade, stay listed under **Kernel not running**, with a count and a filter of their own (`fix=inactive`). They're out of **Fix available**, the **Upgrade** button, Patches, fix deadlines and alerts; a scheduled scan's summary and message name them apart. After a kernel upgrade, the old kernel counts until the minion reboots. A vulnerability of another kernel counts as before unless OSV.dev's records settle it for the running one: in a container, for example, or when OSV.dev has no records for the running kernel. The minion's page says so when its running kernel can't be checked. See [Kernels](https://pipozzz.github.io/salt-shaker/guide/vulnerabilities/#kernels).
+- **Why there is no fix yet, on Ubuntu**: *no fix yet* is now followed by Ubuntu's own status: *fix on its way*, *needs fixing*, *deferred*, *won't be fixed* or *not assessed yet*, for example. It's in the list, in an opened vulnerability and on each minion. The server reads it from the files Canonical publishes with its [security notices](https://github.com/canonical/ubuntu-security-notices) (CC BY-SA 4.0), after the report is ready, and keeps it for 12 hours. It changes no count, and nothing is hidden by it. When a status can't be read, the page says so and keeps the last known one with its date. The API has `ubuntu` and `ubuntuAsOf` on findings and vulnerabilities. See [Ubuntu's own status](https://pipozzz.github.io/salt-shaker/guide/vulnerabilities/#ubuntus-own-status).
+- The CSV export has a new last column, `kernel`. The API has `kernel` on findings, vulnerabilities and packages, and each minion's running kernel with whether it's installed and checked (`kernelInstalled`, `kernelChecked`).
+- **How many CVEs, and how many findings**: the Vulnerabilities page says above the list how many distinct CVEs there are in how many package findings, for example *2,964 CVEs in 5,668 package findings*, and so does each minion's list. A finding is one vulnerability in one package version on one minion, a row in the CSV export, so a second installed kernel adds many findings but few CVEs. `GET /api/vulns` has both numbers, in `totals` and for each minion.
+- When a record names no CVE, its CVE is read from its id, such as `UBUNTU-CVE-2024-2511`, so the export's `cves` column has it, and a CVE that several distributions list counts once.
+- With two versions of a package installed on a minion, such as two kernels, the lists of its findings no longer risk repeated or missing rows.
+- The Overview's **Critical & high vulns** is now **Critical & high to fix**: it counts the ones with a fix and takes its colour from them, with how many have none below. It's grey, not green, while some are left without a fix or on a kernel that isn't running.
+- A minion's count of vulnerabilities with a fix no longer misses one that is in several packages and fixed in only some of them.
+- **Less to download for packages with thousands of matches**: when one package matches thousands of vulnerabilities, as an Ubuntu kernel does, the server now gets the whole list from OSV.dev as ids. Before, everything after the first 1,000 came as full records, about 77 MB for every 150, each time the package was checked. The list for Ubuntu's `linux` 7.0.0-48.48 (2,964 matches) is now three requests and 217 KB. The details of each vulnerability are still downloaded the first time it turns up, then cached.
+
+**Upgrading**
+
+- Adds the `ubuntu_status` table; the migrations run on start.
+- With Ubuntu minions, the server now also calls `https://raw.githubusercontent.com`, for Ubuntu's own status of CVEs without a fix. Only CVE numbers are sent. The first lookup downloads about 150 MB for all the CVEs of an Ubuntu kernel, later ones only what changed. `UBUNTU_VEX_URL=off` turns it off, or point it at a copy of the files. Where a firewall blocks the address, everything else works as before.
+- Kernels are labelled after each minion's next vulnerability scan, and count as before until then. The number of vulnerabilities with a fix, its line in the trend and the fix deadlines may step down with that scan. So may **No fix yet**: unfixed ones only on a kernel that isn't running move to **Kernel not running**.
+- For packages with more than 1,000 matches, the details of some vulnerabilities are downloaded once more after upgrading.
+
 ## 1.56.0
 
 **Integrity**

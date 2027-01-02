@@ -72,12 +72,18 @@ function Summary({ s }: { s: Schedule }) {
     return p.needUpdates ? <Badge tone="amber">{p.needUpdates} minions · {p.packages} packages</Badge> : <Badge tone="green">up to date</Badge>
   }
   if (s.kind === 'vulns' && 'critical' in sum) {
-    const v = sum as { scanned: number; critical: number; high: number; fixable: number }
+    // summaries from before don't tell kernels apart
+    const v = sum as { scanned: number; critical: number; high: number; fixable: number; inactive?: number }
     return (
       <Link to="/vulnerabilities" className="flex flex-wrap gap-1">
         {v.critical > 0 && <Badge tone="red">{v.critical} critical</Badge>}
         {v.high > 0 && <Badge tone="amber">{v.high} high</Badge>}
-        {v.critical + v.high > 0 ? <Badge>{v.fixable} with a fix</Badge> : <Badge tone="green">nothing critical or high · {v.scanned} scanned</Badge>}
+        {v.critical + v.high > 0 ? <Badge>{v.fixable} with a fix</Badge> : <Badge tone={v.inactive ? 'zinc' : 'green'}>nothing critical or high · {v.scanned} scanned</Badge>}
+        {!!v.inactive && (
+          <Badge title="Critical and high ones only in installed kernels that the minions weren't running">
+            {v.inactive} {v.critical + v.high > 0 && 'more '}only on a kernel not running
+          </Badge>
+        )}
       </Link>
     )
   }

@@ -237,6 +237,21 @@ export const osvVuln = sqliteTable('osv_vuln', {
   fetchedAt: integer('fetched_at', { mode: 'timestamp_ms' }).notNull(),
 })
 
+// Ubuntu's own status of a CVE in a source package of a release, from Canonical's VEX files (see
+// server/ubuntu-status.ts). `etag` is the file's, to ask whether it changed; null when it has none.
+export const ubuntuStatus = sqliteTable(
+  'ubuntu_status',
+  {
+    cve: text('cve').notNull(),
+    release: text('release').notNull(),
+    package: text('package').notNull(),
+    status: text('status').notNull(),
+    etag: text('etag'),
+    fetchedAt: integer('fetched_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.cve, t.release, t.package] })],
+)
+
 /** Vulnerabilities the team accepted the risk of: left out of counts, alerts and Patches until they expire. */
 export const vulnAcceptance = sqliteTable('vuln_acceptance', {
   vulnId: text('vuln_id').primaryKey(),
@@ -270,6 +285,7 @@ export const vulnFix = sqliteTable(
 export const vulnReport = sqliteTable('vuln_report', {
   id: text('id').primaryKey(),
   key: text('key').notNull(),
+  /** later than the report's own once Ubuntu's statuses are in it, so the instances that only show it see that it's another one */
   builtAt: integer('built_at', { mode: 'timestamp_ms' }).notNull(),
   data: text('data').notNull(),
 })

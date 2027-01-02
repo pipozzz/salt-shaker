@@ -25,6 +25,7 @@ import { collectMetrics, formatMetrics } from './metrics'
 import { Notifier } from './notify'
 import { PresenceWatcher } from './presence'
 import { systemStatus } from './system'
+import { UbuntuVexClient } from './ubuntu-status'
 import { OsvClient, VulnService } from './vulns'
 import { automationRoutes } from './routes/automation'
 import { pushRoutes } from './routes/push'
@@ -108,7 +109,13 @@ const keyList = async () => {
 const acceptedMinions = async () => (await keyList())?.ids ?? null
 // ROLE: a web instance leaves the background work to a worker, a worker doesn't serve the UI or API
 const background = config.role !== 'web'
-const vulns = new VulnService(db, schema, new OsvClient(config.osvApiUrl), { minions: acceptedMinions, builds: background, fixDeadlines: config.fixDeadlines })
+const vulns = new VulnService(db, schema, new OsvClient(config.osvApiUrl), {
+  minions: acceptedMinions,
+  builds: background,
+  fixDeadlines: config.fixDeadlines,
+  // also on a web instance, which looks nothing up: without it, it doesn't show the worker's statuses
+  ubuntu: config.ubuntuVexUrl ? new UbuntuVexClient(config.ubuntuVexUrl) : null,
+})
 const history = new HistoryRecorder(db, schema, events, config.historyDays, config.auditDays, saltBackground)
 const notifier = new Notifier(db, schema, config.publicUrl)
 if (config.smtpUrl) notifier.mail = smtpMailer(config.smtpUrl, config.smtpFrom)

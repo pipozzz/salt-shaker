@@ -116,7 +116,7 @@ seed(
     target: '*',
     targetType: 'glob',
     cron: '30 3 * * *',
-    lastSummary: { scanned: 6, notCovered: 0, affected: 6, critical: 1, high: 2, fixable: 6, noreturn: 0 },
+    lastSummary: { scanned: 6, notCovered: 0, affected: 5, critical: 1, high: 3, fixable: 3, inactive: 1, noreturn: 0 },
   },
   () => 'ok',
   () => '6 ok · 0 failed',

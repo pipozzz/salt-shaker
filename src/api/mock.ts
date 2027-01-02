@@ -35,7 +35,7 @@ function makeGrains(id: string, os: string, osrelease: string, cpus: number, mem
     osrelease,
     osfinger,
     kernel: 'Linux',
-    kernelrelease: os === 'Rocky' ? '5.14.0-503.el9.x86_64' : '6.8.0-48-generic',
+    kernelrelease: os === 'Rocky' ? '5.14.0-503.11.1.el9_5.x86_64' : '6.8.0-48-generic',
     cpuarch: 'x86_64',
     cpu_model: 'AMD EPYC 7763 64-Core Processor',
     num_cpus: cpus,

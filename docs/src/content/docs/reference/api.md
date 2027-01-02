@@ -44,6 +44,14 @@ curl -s "https://salt.example.com/api/vulns?wait=0" -H "Authorization: Bearer $S
 curl -s "https://salt.example.com/api/vulns/export?severity=critical,high&fix=1" -H "Authorization: Bearer $SALT_SHAKER_TOKEN" -o vulns.csv
 ```
 
+In the report, `totals` has the number of distinct CVEs (`cves`) and of findings (`findings`), and each entry of `minions` has the same two for that minion. A finding is one vulnerability in one package version on one minion, which is a row of the export without filters. A vulnerability that names no CVE counts as one.
+
+The export has a row per finding. `fix=1` keeps the rows with a fixed version to install, `fix=0` those without one on that minion and `fix=inactive` those in a [kernel that isn't running](/salt-shaker/guide/vulnerabilities/#kernels), with a fix or without; leave it out for all of them. The last column, `kernel`, is `running`, `not running`, `not a kernel` or `running kernel unchecked`, and empty for other packages.
+
+In the JSON, `kernel` on a finding, a vulnerability or a minion's package is `running`, `not-running`, `not-a-kernel`, `unmatched` (another kernel than the running one, but nothing tells whether that one has the same vulnerability, so this one counts) or `null`. On a vulnerability it's `not-running` only when that's so for all its findings, and on a package `unmatched` when that's so for any of them. On a minion, `kernel` is the running kernel's release, `kernelInstalled` says whether an installed package provides it, and `kernelChecked` whether its own vulnerabilities are among the findings; `false` doesn't mean that it has none. All three are `null` in a scan from before it asked for the running kernel. On systems without kernel labels (Alpine, and those OSV.dev doesn't cover), `kernel` still has the release and the other two are `null`. `fixable` leaves out the kernels that aren't running, and `counts.inactive` is the number of vulnerabilities found only in those.
+
+`ubuntu` on a finding is [Ubuntu's own status](/salt-shaker/guide/vulnerabilities/#ubuntus-own-status) of one without a fix on an Ubuntu release: `pending`, `needed`, `deferred`, `ignored`, `needs-triage`, `affected`, `not_affected`, `fixed`, `pro` (Ubuntu only has one under Ubuntu Pro) or `unknown`. It's `null` for every other finding, and everywhere when the server has it turned off. On a vulnerability it's the status its findings share, or `differs`. `ubuntuAsOf` is when the status was read, if it couldn't be read again for too long, and otherwise `null`. No status changes `fixable` or a count. The statuses are looked up after the report is ready, which `updating` and `wait` don't cover: `ubuntu` on the report has `lookingUp`, its `progress`, and how many CVEs couldn't be read and why (`failed`, `error`; `failed` is 0 when the lookup stopped before it could count them); it's `null` when the lookup is turned off. The export doesn't have the statuses.
+
 ## Endpoints
 
 | Endpoint | What it does |

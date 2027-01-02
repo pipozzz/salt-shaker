@@ -4,6 +4,8 @@ import type { MaintenanceWindow } from '../lib/windows'
 import type { ResolvedStep, RunbookInput } from '../lib/runbook'
 import type { KnownErrorId } from '../lib/known-errors'
 import type { FalcoPriority } from '../lib/integrity'
+import type { Fix, KernelUse } from '../lib/kernel'
+import type { UbuntuStatus } from '../lib/ubuntu'
 import { streamEvents } from './sse'
 import { SaltError, type Grains, type Lowstate, type SaltEvent, type Session, type Transport } from './types'
 
@@ -958,7 +960,8 @@ export const scopes = {
 export const system = () => request<SystemStatus>('/api/system')
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'unknown'
-export type SeverityCounts = Record<Severity, number> & { fixable: number }
+/** fixable: with a fix to install; inactive: only in kernels that aren't running; the rest have no fix yet */
+export type SeverityCounts = Record<Severity, number> & { fixable: number; inactive: number }
 
 /** How fresh the vulnerability report is, and whether the server is still building it. */
 export interface VulnStatus {
@@ -968,16 +971,36 @@ export interface VulnStatus {
   /** OSV.dev couldn't be reached; the report comes from what was cached */
   error: string | null
   unchecked: number
+  /**
+   * The lookup of Ubuntu's own statuses, which the report doesn't wait for: whether it's running, and
+   * how many CVEs couldn't be read and why, or 0 with an error when it stopped before it was done. Null
+   * when the server has it turned off.
+   */
+  ubuntu: { lookingUp: boolean; progress: { done: number; total: number } | null; failed: number; error: string | null } | null
   /** days to fix in once a fix is out, by severity; empty when fix deadlines are off */
   deadlines: Partial<Record<Severity, number>>
 }
 
-export interface VulnMinion {
+/** Distinct CVEs, and findings: one vulnerability in one package version on one minion, a row of the CSV export. */
+export interface FindingTotals {
+  cves: number
+  findings: number
+}
+
+export interface VulnMinion extends FindingTotals {
   minion: string
   jid: string
   scannedAt: string
   os: string | null
   ecosystem: string | null
+  /**
+   * The running kernel's release; whether an installed package provides it, and whether its own
+   * vulnerabilities are among the findings. Null when the scan doesn't tell, and the last two also on
+   * systems without kernel labels.
+   */
+  kernel: string | null
+  kernelInstalled: boolean | null
+  kernelChecked: boolean | null
   packages: number
   error: string | null
   counts: SeverityCounts
@@ -996,9 +1019,14 @@ export interface Vuln {
 
 export interface VulnSummary extends Vuln {
   packages: string[]
+  /** what can be said of all its findings: not-running only when every one is; null when it's in other packages too */
+  kernel: KernelUse | null
   minions: number
-  /** minions where a fixed version exists */
+  /** minions where a fixed version can be installed */
   fixable: number
+  /** Ubuntu's own status when all its findings without a fix there share it; null when there are none */
+  ubuntu: UbuntuStatus | 'differs' | null
+  ubuntuAsOf: string | null
   /** the earliest fix deadline among its minions, and on how many it has passed */
   dueAt: string | null
   overdue: number
@@ -1009,6 +1037,12 @@ export interface VulnFinding extends Vuln {
   version: string
   binaries: string[]
   fixed: string | null
+  /** whether the package is the running kernel, another one or none; null for everything else */
+  kernel: KernelUse | null
+  /** Ubuntu's own status, without a fix on one of its releases; null for every other */
+  ubuntu: UbuntuStatus | null
+  /** when that was read, if it couldn't be read again for too long */
+  ubuntuAsOf: string | null
   /** the fix deadline, when its severity has one and a fix is out */
   dueAt: string | null
 }
@@ -1019,6 +1053,9 @@ export interface VulnAffected {
   version: string
   binaries: string[]
   fixed: string | null
+  kernel: KernelUse | null
+  ubuntu: UbuntuStatus | null
+  ubuntuAsOf: string | null
   dueAt: string | null
 }
 
@@ -1044,8 +1081,10 @@ export interface MinionPackages {
   updating: boolean
   minion: string
   os: string | null
+  /** whether the running kernel's own vulnerabilities are among those of the packages; null when the scan doesn't tell */
+  kernelChecked: boolean | null
   scannedAt: string
-  packages: Array<{ name: string; version: string; binaries: string[]; vulns: number; fixable: number; worst: Severity | null }>
+  packages: Array<{ name: string; version: string; binaries: string[]; kernel: KernelUse | null; vulns: number; fixable: number; worst: Severity | null }>
 }
 
 export interface PackageSearch {
@@ -1063,20 +1102,20 @@ export interface VulnAccepted extends VulnAcceptance {
   minions: number
 }
 
-/** The report's totals on one day (UTC): distinct vulnerabilities by severity, with a fix, and minions */
+/** The report's totals on one day (UTC): distinct vulnerabilities by severity, with a fix to install, and minions */
 export type VulnDay = Record<Severity, number> & { day: string; fixable: number; minions: number; affected: number }
 
 export const vulns = {
   // no waiting: the server sends the report it has; while it builds the next one the page asks again
-  report: () => request<VulnStatus & { minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
+  report: () => request<VulnStatus & { totals: FindingTotals; minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
   /** per-minion counts only, without waiting for a report that's being built */
   minions: () => request<VulnStatus & { minions: VulnMinion[] }>('/api/vulns?only=minions&wait=0'),
   minion: (id: string) => request<VulnStatus & { minion: VulnMinion; findings: VulnFinding[] }>(`/api/vulns/minions/${encodeURIComponent(id)}`),
-  /** CSV of every finding matching the page's filters */
-  exportUrl: (f: { severity?: string; fix?: boolean; due?: string; q?: string }) => {
+  /** CSV of every finding matching the page's filters; fix is 1 (has a fixed version to install), 0 (has none) or inactive (in a kernel that isn't running) */
+  exportUrl: (f: { severity?: string; fix?: Fix; due?: string; q?: string }) => {
     const p = new URLSearchParams()
     if (f.severity) p.set('severity', f.severity)
-    if (f.fix) p.set('fix', '1')
+    if (f.fix) p.set('fix', f.fix)
     if (f.due) p.set('due', f.due)
     if (f.q) p.set('q', f.q)
     const qs = p.toString()

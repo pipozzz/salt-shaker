@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { falcoPriority, type FalcoPriority } from '../src/lib/integrity'
 import { masterHostFrom } from '../src/lib/master'
+import { parseUbuntuVexUrl } from './ubuntu-status'
 import { parseFixDeadlines, type FixDeadlines } from './vulns'
 
 export interface Config {
@@ -33,6 +34,8 @@ export interface Config {
   trustedOrigins: string[]
   /** OSV.dev API, or a mirror of it, for the vulnerability check */
   osvApiUrl: string
+  /** Canonical's VEX files, or a copy of them, for Ubuntu's own status of what has no fix; null asks nobody */
+  ubuntuVexUrl: string | null
   /** How long job history is kept in the database. */
   historyDays: number
   /** How long audit entries are kept; 0 keeps them forever. */
@@ -152,6 +155,7 @@ export function loadConfig(): Config {
     smtpFrom: process.env.SMTP_FROM?.trim() || `Salt Shaker <salt-shaker@${hostOf(process.env.PUBLIC_URL) ?? 'localhost'}>`,
     instanceName: process.env.INSTANCE_NAME?.trim() || hostOf(process.env.PUBLIC_URL) || 'salt-shaker',
     osvApiUrl: (process.env.OSV_API_URL ?? 'https://api.osv.dev').replace(/\/+$/, ''),
+    ubuntuVexUrl: parseUbuntuVexUrl(process.env.UBUNTU_VEX_URL),
     trustedOrigins: (process.env.TRUSTED_ORIGINS ?? '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
   }
 }

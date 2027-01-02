@@ -145,20 +145,23 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
     return c.json({ ok: true })
   })
 
-  /** Every finding as CSV, with the page's filters: ?severity=critical,high&fix=1&due=overdue&q=openssl */
+  /**
+   * Every finding as CSV, with the page's filters: ?severity=critical,high&fix=1&due=overdue&q=openssl.
+   * fix=1 keeps the findings with a fixed version, fix=0 those without one on that minion.
+   */
   r.get('/vulns/export', async (c) => {
     const got = await report(c, 3000)
     const due = await vulns.dueDates(got.report)
     const now = vulns.clock()
     const severities = (c.req.query('severity') ?? '').split(',').filter(Boolean)
-    const fixOnly = c.req.query('fix') === '1'
+    const fix = c.req.query('fix')
     const dueWant = c.req.query('due') ?? ''
     const q = (c.req.query('q') ?? '').toLowerCase()
     const rows: FindingRow[] = []
     for (const m of got.report?.minions ?? []) {
       for (const f of m.findings) {
         if (severities.length && !severities.includes(f.vuln.severity)) continue
-        if (fixOnly && !f.fixed) continue
+        if ((fix === '1' && !f.fixed) || (fix === '0' && f.fixed)) continue
         const d = due.get(`${f.vuln.id}|${m.minion}`)
         if (!dueMatches(dueWant, d, now)) continue
         if (q && ![m.minion, f.package, f.vuln.id, f.vuln.summary, ...f.vuln.cves].some((x) => x.toLowerCase().includes(q))) continue

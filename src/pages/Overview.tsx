@@ -128,11 +128,11 @@ export function OverviewPage() {
         {mode !== 'live' && (
           <Tile to="/vulnerabilities">
             <Stat
-              label="Critical & high vulns"
+              label="Critical & high to fix"
               value={o.vulns ? o.vulns.critical + o.vulns.high : vulns.loading ? '…' : '—'}
               icon={<ShieldAlert />}
-              tone={!o.vulns ? 'zinc' : o.vulns.critical ? 'red' : o.vulns.high ? 'amber' : 'green'}
-              hint={o.vulns ? `${o.vulns.fixable} with a fix${o.vulns.overdue ? ` · ${o.vulns.overdue} overdue` : ''} · ${o.vulns.affected}/${o.vulns.scanned} minions` : vulns.loading ? null : 'no vulnerability scan yet'}
+              tone={!o.vulns ? 'zinc' : o.vulns.critical ? 'red' : o.vulns.high ? 'amber' : o.vulns.unfixed ? 'zinc' : 'green'}
+              hint={o.vulns ? `${o.vulns.unfixed} without a fix${o.vulns.overdue ? ` · ${o.vulns.overdue} overdue` : ''} · ${o.vulns.affected}/${o.vulns.scanned} minions` : vulns.loading ? null : 'no vulnerability scan yet'}
             />
           </Tile>
         )}

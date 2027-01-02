@@ -1019,14 +1019,15 @@ export function unpackReport(data: string): VulnReport {
 export function severityCounts(findings: Finding[]) {
   const counts = Object.fromEntries(SEVERITIES.map((s) => [s, 0])) as Record<Severity, number>
   const seen = new Set<string>()
-  let fixable = 0
+  // in any of the packages it's in, as the list of vulnerabilities counts it
+  const fixable = new Set<string>()
   for (const f of findings) {
+    if (f.fixed) fixable.add(f.vuln.id)
     if (seen.has(f.vuln.id)) continue
     seen.add(f.vuln.id)
     counts[f.vuln.severity]++
-    if (f.fixed) fixable++
   }
-  return { ...counts, fixable }
+  return { ...counts, fixable: fixable.size }
 }
 
 /** What a scheduled scan found on the minions that answered it: its notification and summary. */

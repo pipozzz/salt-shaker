@@ -55,6 +55,15 @@ const DEMO: DemoVuln[] = [
     ],
   },
   {
+    id: 'DEMO-2026-0211',
+    cves: [],
+    severity: 'high',
+    score: 7.8,
+    summary: 'A local user can gain root through an out-of-bounds write in the kernel’s network packet scheduler.',
+    package: 'linux',
+    hits: ['web-01', 'web-02'].map((m): Hit => [m, '6.8.0-48.48', null, ['linux-modules-6.8.0-48-generic', 'linux-headers-6.8.0-48-generic']]),
+  },
+  {
     id: 'DEMO-2026-0219',
     cves: [],
     severity: 'medium',

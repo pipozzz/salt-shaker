@@ -23,13 +23,14 @@ Each minion's latest successful inventory from the last 30 days counts, so scann
 
 ## Reading the results
 
+- **Fix available** and **No fix yet** above the list add up to every vulnerability found, each with how many are critical and high. A vulnerability with a fix on only some of its minions counts as **Fix available**; the list says on how many, for example *1 with a fix*.
 - **By vulnerability** lists every vulnerability found, worst first, with the affected package, a summary and on how many minions it was found. Open one to see each minion's installed version and the version that fixes it.
 - **By minion** shows each minion's counts per severity and how many have a fix; open a minion to see its list.
-- Filter by severity, search for a CVE, package or text, and tick **Fix available** to hide the ones nobody can fix yet. The filters are kept in the page address.
+- Filter by severity, search for a CVE, package or text, and choose **Fix available** or **No fix yet** to see just those. In *By minion*, they show the minions with at least one such vulnerability, and each filter is checked on its own: a minion with an unfixed critical vulnerability and a fix for another one matches both *Critical* and **Fix available**. The filters are kept in the page address (`fix=1` and `fix=0` for the fix).
 - **Upgrade on N minions** opens [Run](/salt-shaker/guide/run/) with `pkg.install pkgs=[…] only_upgrade=True` for the minions that have a fix. Nothing runs until you start it there.
 - On [Patches](/salt-shaker/guide/patches/#security-fixes), the pending upgrades that fix something are marked, and **Upgrade security fixes** installs just those. After an upgrade there, the minions' inventory is refreshed, so the report catches up right away.
 
-**Export CSV** downloads every finding with the page's filters, one row per minion and package: the installed and fixed versions, the vulnerability and its CVEs, the severity and CVSS score, the fix deadline, a summary and when the inventory was taken. Handy for a ticketing system or a report.
+**Export CSV** downloads every finding with the page's filters, one row per minion and package: the installed and fixed versions, the vulnerability and its CVEs, the severity and CVSS score, the fix deadline, a summary and when the inventory was taken. Each row is about one minion, so with **No fix yet** it also has the minions still without a fix for a vulnerability that others have one for. Handy for a ticketing system or a report.
 
 The [Minions](/salt-shaker/guide/minions/) list gets a **Vulnerabilities** column once there is a scan, linking to the **Vulnerabilities** tab of each minion's page, and its CSV export includes the counts.
 
@@ -66,7 +67,7 @@ An accepted vulnerability drops out of the counts, the Minions column, the CSV e
 
 ### Things to know
 
-- Debian and Ubuntu track many CVEs that they decided not to fix in a stable release, or haven't yet; those show *no fix yet*. **Fix available** narrows the list to what an upgrade solves.
+- Debian and Ubuntu track many CVEs that they decided not to fix in a stable release, or haven't yet; those show *no fix yet*. **Fix available** narrows the list to what an upgrade solves, and **No fix yet** to the rest.
 - The installed kernel package is checked, not the running kernel: after a kernel upgrade, a minion is only safe once it rebooted.
 - Packages from other repositories (Docker, PostgreSQL's own, PPAs, your own builds) are matched by name against the distribution's data, which may not be right for them.
 - The results are only as good as the trackers; treat them as a guide for patching, not as an audit.

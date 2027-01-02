@@ -493,12 +493,12 @@ function ComplianceBadge({ c, loading }: { c?: { status: 'ok' | 'drift' | 'error
   )
 }
 
-function VulnsCell({ m }: { m?: { minion: string; error: string | null; counts: Parameters<typeof CountsBadges>[0]['counts'] } }) {
+function VulnsCell({ m }: { m?: { minion: string; error: string | null } & Parameters<typeof CountsBadges>[0]['of'] }) {
   if (!m) return <span className="text-xs text-zinc-500 dark:text-zinc-400">not scanned</span>
   if (m.error) return <span className="text-xs text-zinc-500 dark:text-zinc-400" title={m.error}>not covered</span>
   return (
     <Link to={`/minions/${encodeURIComponent(m.minion)}?tab=vulns`} onClick={(e) => e.stopPropagation()} className="rounded-md focus-visible:outline-2 focus-visible:outline-accent-500">
-      <CountsBadges counts={m.counts} />
+      <CountsBadges of={m} />
     </Link>
   )
 }

@@ -1,5 +1,6 @@
 import type { Change, HistoryJob, RunbookRun, MinionCompliance, MinionUpdates, VulnAccepted, VulnMinion, VulnSummary } from '../api/server'
 import type { KeyList } from '../api/types'
+import { vulnFix } from './kernel'
 
 /*
  * The fleet overview: a few numbers per area and a list of what needs someone's attention,
@@ -44,7 +45,11 @@ export interface Overview {
   minions: { accepted: number; up: number | null; down: number | null; pending: number }
   compliance: { checked: number; ok: number; drift: number; error: number; checkedAt: string | null } | null
   patches: { scanned: number; needing: number; packages: number; checkedAt: string | null } | null
-  vulns: { critical: number; high: number; fixable: number; affected: number; scanned: number; overdue: number } | null
+  /**
+   * critical and high: those with a fix; unfixed: the critical and high ones without one; inactive:
+   * the critical and high ones only in kernels that aren't running
+   */
+  vulns: { critical: number; high: number; unfixed: number; inactive: number; affected: number; scanned: number; overdue: number } | null
   jobs: { failed: number } | null
   attention: AttentionItem[]
 }
@@ -85,12 +90,13 @@ export function overview(i: OverviewInput): Overview {
   let vulns: Overview['vulns'] = null
   if (i.vulns && i.vulns.minions.length) {
     const scanned = i.vulns.minions.filter((m) => !m.error)
-    const by = (s: VulnSummary['severity']) => i.vulns!.vulns.filter((v) => v.severity === s)
-    const fixableBad = i.vulns.vulns.filter((v) => (v.severity === 'critical' || v.severity === 'high') && v.fixable > 0)
+    const bad = i.vulns.vulns.filter((v) => v.severity === 'critical' || v.severity === 'high')
+    const fixableBad = bad.filter((v) => vulnFix(v) === '1')
     vulns = {
-      critical: by('critical').length,
-      high: by('high').length,
-      fixable: i.vulns.vulns.filter((v) => v.fixable > 0).length,
+      critical: fixableBad.filter((v) => v.severity === 'critical').length,
+      high: fixableBad.filter((v) => v.severity === 'high').length,
+      unfixed: bad.filter((v) => vulnFix(v) === '0').length,
+      inactive: bad.filter((v) => vulnFix(v) === 'inactive').length,
       affected: scanned.filter((m) => m.counts.critical + m.counts.high + m.counts.medium + m.counts.low + m.counts.unknown > 0).length,
       scanned: scanned.length,
       overdue: i.vulns.vulns.filter((v) => v.overdue > 0).length,
@@ -99,7 +105,7 @@ export function overview(i: OverviewInput): Overview {
       const worst = fixableBad[0]
       add({
         id: 'vulns',
-        level: fixableBad.some((v) => v.severity === 'critical') ? 'critical' : 'warning',
+        level: vulns.critical ? 'critical' : 'warning',
         title: `${plural(fixableBad.length, 'critical or high vulnerability', 'critical or high vulnerabilities')} with a fix`,
         detail: `${worst.id} in ${worst.packages.join(', ')} on ${plural(worst.fixable, 'minion')}${fixableBad.length > 1 ? `, and ${fixableBad.length - 1} more` : ''}`,
         to: '/patches',

@@ -1,19 +1,22 @@
 import type { FindingRow } from '../lib/export'
+import { actionable, kernelOfAll, type KernelUse } from '../lib/kernel'
 import { recordDemoAudit } from './demo-audit'
-import type { InstalledPackage, MinionPackages, PackageSearch, Severity, SeverityCounts, Vuln, VulnAccepted, VulnAcceptance, VulnAffected, VulnDay, VulnFinding, VulnFixes, VulnMinion, VulnStatus, VulnSummary } from './server'
+import type { FindingTotals, InstalledPackage, MinionPackages, PackageSearch, Severity, SeverityCounts, Vuln, VulnAccepted, VulnAcceptance, VulnAffected, VulnDay, VulnFinding, VulnFixes, VulnMinion, VulnStatus, VulnSummary } from './server'
 
 /*
  * The demo's vulnerability report. The real one is built by the server from package inventories
  * and OSV.dev; here it's a fixed, made-up set (DEMO-… ids) over the demo minions.
  */
 
-type Hit = [minion: string, version: string, fixed: string | null, binaries: string[]]
+/** `kernel`: whether it's the kernel the minion runs; only for packages from a kernel's source */
+type Hit = [minion: string, version: string, fixed: string | null, binaries: string[], kernel?: KernelUse]
 interface DemoVuln extends Vuln {
   package: string
   hits: Hit[]
 }
 
 const ubuntu24 = (v: string) => `${v}ubuntu0.24.04.1`
+const noble = (abi: number) => [`linux-modules-6.8.0-${abi}-generic`, `linux-headers-6.8.0-${abi}-generic`]
 const DEMO: DemoVuln[] = [
   {
     id: 'DEMO-2026-0101',
@@ -55,13 +58,38 @@ const DEMO: DemoVuln[] = [
     ],
   },
   {
+    // in the kernel web-01 upgraded from, and fixed in the one it runs
+    id: 'DEMO-2026-0198',
+    cves: [],
+    severity: 'high',
+    score: 7.0,
+    summary: 'A local user can read kernel memory through a missing bounds check in the io_uring ring setup.',
+    package: 'linux',
+    hits: [['web-01', '6.8.0-45.45', '6.8.0-48.48', noble(45), 'not-running']],
+  },
+  {
+    id: 'DEMO-2026-0211',
+    cves: [],
+    severity: 'high',
+    score: 7.8,
+    summary: 'A local user can gain root through an out-of-bounds write in the kernel’s network packet scheduler.',
+    package: 'linux',
+    hits: [
+      ['web-01', '6.8.0-45.45', null, noble(45), 'not-running'],
+      ['web-01', '6.8.0-48.48', null, noble(48), 'running'],
+      ['web-02', '6.8.0-48.48', null, noble(48), 'running'],
+      // it runs a kernel from another source; from this one it only has the libc headers
+      ['worker-01', '5.15.0-126.136', null, ['linux-libc-dev'], 'not-a-kernel'],
+    ],
+  },
+  {
     id: 'DEMO-2026-0219',
     cves: [],
     severity: 'medium',
     score: 5.5,
     summary: 'A local user can crash the kernel through a use-after-free in the netfilter connection tracker.',
     package: 'kernel',
-    hits: [['mon-01', '5.14.0-503.11.1.el9_5', '5.14.0-503.15.1.el9_5', ['kernel', 'kernel-core']]],
+    hits: [['mon-01', '5.14.0-503.11.1.el9_5', '5.14.0-503.15.1.el9_5', ['kernel', 'kernel-core'], 'running']],
   },
   {
     id: 'DEMO-2026-0203',
@@ -105,14 +133,27 @@ const DEMO: DemoVuln[] = [
   },
 ]
 
-const SCANNED: Record<string, { os: string; ecosystem: string; packages: number; hoursAgo: number }> = {
-  'web-01': { os: 'ubuntu 24.04', ecosystem: 'Ubuntu:24.04:LTS', packages: 612, hoursAgo: 3 },
-  'web-02': { os: 'ubuntu 24.04', ecosystem: 'Ubuntu:24.04:LTS', packages: 609, hoursAgo: 3 },
+/**
+ * `kernel`: what uname -r said; the Debian ones are like a scan from before it was asked. `unchecked`:
+ * the package that provides it is one OSV.dev has no records for
+ */
+const SCANNED: Record<string, { os: string; ecosystem: string; packages: number; hoursAgo: number; kernel?: string; unchecked?: true }> = {
+  'web-01': { os: 'ubuntu 24.04', ecosystem: 'Ubuntu:24.04:LTS', packages: 612, hoursAgo: 3, kernel: '6.8.0-48-generic' },
+  'web-02': { os: 'ubuntu 24.04', ecosystem: 'Ubuntu:24.04:LTS', packages: 609, hoursAgo: 3, kernel: '6.8.0-48-generic' },
   'db-01': { os: 'debian 12', ecosystem: 'Debian:12', packages: 488, hoursAgo: 3 },
   'cache-01': { os: 'debian 12', ecosystem: 'Debian:12', packages: 402, hoursAgo: 51 },
-  'mon-01': { os: 'rocky 9.4', ecosystem: 'Rocky Linux:9', packages: 431, hoursAgo: 3 },
-  'worker-01': { os: 'ubuntu 22.04', ecosystem: 'Ubuntu:22.04:LTS', packages: 655, hoursAgo: 3 },
+  'mon-01': { os: 'rocky 9.4', ecosystem: 'Rocky Linux:9', packages: 431, hoursAgo: 3, kernel: '5.14.0-503.11.1.el9_5.x86_64' },
+  'worker-01': { os: 'ubuntu 22.04', ecosystem: 'Ubuntu:22.04:LTS', packages: 655, hoursAgo: 3, kernel: '6.8.0-48-generic', unchecked: true },
 }
+
+// what provides a kernel without a vulnerability above: signed images, whose source OSV.dev has no
+// records for, and worker-01's kernel
+const KERNELS: Array<[minion: string, name: string, version: string, binaries: string[], kernel: KernelUse]> = [
+  ['web-01', 'linux-signed', '6.8.0-45.45', ['linux-image-6.8.0-45-generic'], 'not-running'],
+  ['web-01', 'linux-signed', '6.8.0-48.48', ['linux-image-6.8.0-48-generic'], 'running'],
+  ['web-02', 'linux-signed', '6.8.0-48.48', ['linux-image-6.8.0-48-generic'], 'running'],
+  ['worker-01', 'linux-hwe-6.8', '6.8.0-48.48~22.04.1', ['linux-modules-6.8.0-48-generic'], 'running'],
+]
 
 // packages every demo minion has, besides the vulnerable ones above: [name, Debian/Ubuntu version, RPM version]
 const COMMON: Array<[string, string, string, string[]]> = [
@@ -141,34 +182,44 @@ const FIX_SINCE: Record<string, number> = {
   'DEMO-2026-0187|worker-01': 20,
   'DEMO-2026-0187|mon-01': 33,
 }
-/** The fix deadline of a vulnerability on a minion; none without a fix, or once it's accepted. */
-function dueAt(v: DemoVuln, minion: string, fixed: string | null): string | null {
+/** The fix deadline of a finding; none without a fix, in a kernel that isn't running, or once it's accepted. */
+function dueAt(v: DemoVuln, [minion, , fixed, , kernel]: Hit): string | null {
   const days = DEADLINES[v.severity]
-  if (!fixed || !days || accepted.has(v.id)) return null
+  if (!actionable({ fixed, kernel }) || !days || accepted.has(v.id)) return null
   return new Date(Date.now() - (FIX_SINCE[`${v.id}|${minion}`] ?? 2) * DAY + days * DAY).toISOString()
 }
+const fixable = ([, , fixed, , kernel]: Hit) => actionable({ fixed, kernel })
+/** a minion can have a vulnerability more than once, in several of its kernels */
+const minionsOf = (hits: Hit[]) => new Set(hits.map((h) => h[0])).size
 const isOverdue = (at: string | null) => !!at && Date.parse(at) <= Date.now()
 const isDueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && Date.parse(at) - Date.now() <= 3 * DAY
 
 const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0, deadlines: DEADLINES })
 const fields = ({ id, cves, severity, score, summary }: Vuln): Vuln => ({ id, cves, severity, score, summary })
 
+/** As the server counts them, from one entry per hit; the demo's entries name no CVE, so each counts by its own id. */
+const totals = (hits: Vuln[]): FindingTotals => ({ cves: new Set(hits.flatMap((v) => (v.cves.length ? v.cves : [v.id]))).size, findings: hits.length })
+
 function minionRow(minion: string): VulnMinion {
   const s = SCANNED[minion]
-  const counts = Object.fromEntries([...LEVELS, 'fixable'].map((k) => [k, 0])) as SeverityCounts
+  const counts = Object.fromEntries([...LEVELS, 'fixable', 'inactive'].map((k) => [k, 0])) as SeverityCounts
   let overdue = 0
   let dueSoon = 0
   for (const v of visible()) {
-    const hit = v.hits.find((h) => h[0] === minion)
-    if (!hit) continue
+    const hits = v.hits.filter((h) => h[0] === minion)
+    if (!hits.length) continue
     counts[v.severity]++
-    if (hit[2]) counts.fixable++
-    const due = dueAt(v, minion, hit[2])
+    if (hits.some(fixable)) counts.fixable++
+    if (hits.every((h) => h[4] === 'not-running')) counts.inactive++
+    const due = hits.map((h) => dueAt(v, h)).find(Boolean) ?? null
     if (isOverdue(due)) overdue++
     if (isDueSoon(due)) dueSoon++
   }
-  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, packages: s.packages, error: null, counts, overdue, dueSoon }
+  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, kernel: s.kernel ?? null, kernelInstalled: s.kernel ? true : null, kernelChecked: s.kernel ? !s.unchecked : null, packages: s.packages, error: null, counts, ...totals(visible().flatMap((v) => v.hits.filter((h) => h[0] === minion).map(() => v))), overdue, dueSoon }
 }
+
+/** What a hit says about the package on its minion. */
+const finding = (v: DemoVuln, h: Hit) => ({ package: v.package, version: h[1], binaries: h[3], fixed: h[2], kernel: h[4] ?? null, dueAt: dueAt(v, h) })
 
 /** accepted in this browser session; the demo forgets them on reload */
 const accepted = new Map<string, VulnAcceptance>()
@@ -179,38 +230,38 @@ const delay = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 150))
 export const demoVulns = {
   report: () => {
     const list: VulnSummary[] = visible().map((v) => {
-      const dues = v.hits.map((h) => dueAt(v, h[0], h[2])).filter((d): d is string => !!d)
-      return { ...fields(v), packages: [v.package], minions: v.hits.length, fixable: v.hits.filter((h) => h[2]).length, dueAt: dues.sort()[0] ?? null, overdue: dues.filter(isOverdue).length }
+      const dues = v.hits.map((h) => dueAt(v, h)).filter((d): d is string => !!d)
+      return { ...fields(v), packages: [v.package], kernel: kernelOfAll(v.hits.map((h) => h[4] ?? null)), minions: minionsOf(v.hits), fixable: minionsOf(v.hits.filter(fixable)), dueAt: dues.sort()[0] ?? null, overdue: dues.filter(isOverdue).length }
     })
     list.sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.minions - a.minions)
     const acc: VulnAccepted[] = [...accepted].map(([id, a]) => {
       const v = DEMO.find((x) => x.id === id)!
-      return { id, vuln: fields(v), packages: [v.package], minions: v.hits.length, ...a }
+      return { id, vuln: fields(v), packages: [v.package], minions: minionsOf(v.hits), ...a }
     })
-    return delay({ ...status(), minions: Object.keys(SCANNED).sort().map(minionRow), vulns: list, accepted: acc })
+    return delay({ ...status(), totals: totals(visible().flatMap((v) => v.hits.map(() => v))), minions: Object.keys(SCANNED).sort().map(minionRow), vulns: list, accepted: acc })
   },
   minions: () => delay({ ...status(), minions: Object.keys(SCANNED).sort().map(minionRow) }),
   minion: (id: string) => {
     if (!SCANNED[id]) return Promise.reject(new Error('This minion has no inventory yet'))
-    const findings: VulnFinding[] = visible().flatMap((v) => v.hits.filter((h) => h[0] === id).map(([, version, fixed, binaries]) => ({ ...fields(v), package: v.package, version, fixed, binaries, dueAt: dueAt(v, id, fixed) })))
+    const findings: VulnFinding[] = visible().flatMap((v) => v.hits.filter((h) => h[0] === id).map((h) => ({ ...fields(v), ...finding(v, h) })))
     return delay({ ...status(), minion: minionRow(id), findings })
   },
   /** every finding, for the CSV export */
   findings: (): FindingRow[] =>
-    visible().flatMap((v) => v.hits.map(([minion, version, fixed, binaries]) => ({ minion, os: SCANNED[minion].os, scannedAt: minionRow(minion).scannedAt, package: v.package, binaries, version, ...fields(v), fixed, dueAt: dueAt(v, minion, fixed) }))).sort(
+    visible().flatMap((v) => v.hits.map((h) => ({ minion: h[0], os: SCANNED[h[0]].os, scannedAt: minionRow(h[0]).scannedAt, ...fields(v), ...finding(v, h) }))).sort(
       (a, b) => a.minion.localeCompare(b.minion) || RANK[a.severity] - RANK[b.severity],
     ),
   byId: (id: string) => {
     const v = DEMO.find((x) => x.id === id)
     if (!v) return Promise.reject(new Error('Not found on any minion'))
-    const minions: VulnAffected[] = v.hits.map(([minion, version, fixed, binaries]) => ({ minion, package: v.package, version, fixed, binaries, dueAt: dueAt(v, minion, fixed) }))
+    const minions: VulnAffected[] = v.hits.map((h) => ({ minion: h[0], ...finding(v, h) }))
     return delay({ ...status(), vuln: fields(v), minions, acceptance: accepted.get(id) ?? null })
   },
   fixes: (_wait = 0) => {
     const out: VulnFixes = {}
     for (const v of visible()) {
-      for (const [minion, , fixed, binaries] of v.hits) {
-        if (!fixed) continue
+      for (const [minion, , fixed, binaries, kernel] of v.hits) {
+        if (!fixed || !actionable({ fixed, kernel })) continue
         const e = (out[minion] ??= { ecosystem: SCANNED[minion].ecosystem, packages: {} })
         for (const b of binaries) (e.packages[b] ??= []).push({ id: v.id, severity: v.severity, fixed })
       }
@@ -223,17 +274,21 @@ export const demoVulns = {
     const rpm = s.ecosystem.startsWith('Rocky')
     const rows = new Map<string, MinionPackages['packages'][number]>()
     for (const v of visible()) {
-      for (const [m, version, fixed, binaries] of v.hits) {
+      for (const h of v.hits) {
+        const [m, version, , binaries, kernel = null] = h
         if (m !== id) continue
-        const r = rows.get(v.package) ?? { name: v.package, version, binaries, vulns: 0, fixable: 0, worst: null }
+        // a package can be installed in several versions, as kernels are
+        const key = `${v.package}|${version}`
+        const r = rows.get(key) ?? { name: v.package, version, binaries, kernel, vulns: 0, fixable: 0, worst: null }
         r.vulns++
-        if (fixed) r.fixable++
+        if (fixable(h)) r.fixable++
         if (!r.worst || RANK[v.severity] < RANK[r.worst]) r.worst = v.severity
-        rows.set(v.package, r)
+        rows.set(key, r)
       }
     }
-    for (const [name, deb, rpmVersion, binaries] of COMMON) if (!rows.has(name)) rows.set(name, { name, version: rpm ? rpmVersion : deb, binaries: rpm ? [name] : binaries, vulns: 0, fixable: 0, worst: null })
-    return delay<MinionPackages>({ updating: false, minion: id, os: s.os, scannedAt: minionRow(id).scannedAt, packages: [...rows.values()].sort((a, b) => a.name.localeCompare(b.name)) })
+    for (const [m, name, version, binaries, kernel] of KERNELS) if (m === id) rows.set(`${name}|${version}`, { name, version, binaries, kernel, vulns: 0, fixable: 0, worst: null })
+    for (const [name, deb, rpmVersion, binaries] of COMMON) rows.set(name, { name, version: rpm ? rpmVersion : deb, binaries: rpm ? [name] : binaries, kernel: null, vulns: 0, fixable: 0, worst: null })
+    return delay<MinionPackages>({ updating: false, minion: id, os: s.os, kernelChecked: s.kernel ? !s.unchecked : null, scannedAt: minionRow(id).scannedAt, packages: [...rows.values()].sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version)) })
   },
   packages: (q: string) => {
     const needle = q.toLowerCase()
@@ -242,12 +297,13 @@ export const demoVulns = {
       if (!name.toLowerCase().includes(needle) && !binaries.some((b) => b.toLowerCase().includes(needle))) return
       const s = SCANNED[minion]
       const g = groups.get(`${s.ecosystem}|${name}|${version}`) ?? { name, version, ecosystem: s.ecosystem, os: s.os, binaries, minions: [] }
-      g.minions.push(minion)
+      if (!g.minions.includes(minion)) g.minions.push(minion)
       groups.set(`${s.ecosystem}|${name}|${version}`, g)
     }
     for (const minion of Object.keys(SCANNED).sort()) {
       const rpm = SCANNED[minion].ecosystem.startsWith('Rocky')
       for (const v of DEMO) for (const [m, version, , binaries] of v.hits) if (m === minion) add(minion, v.package, version, binaries)
+      for (const [m, name, version, binaries] of KERNELS) if (m === minion) add(minion, name, version, binaries)
       for (const [name, deb, rpmVersion, binaries] of COMMON) add(minion, name, rpm ? rpmVersion : deb, rpm ? [name] : binaries)
     }
     const list = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name) || (a.os ?? '').localeCompare(b.os ?? '') || b.version.localeCompare(a.version))
@@ -275,7 +331,7 @@ export const demoVulns = {
 
 /** a made-up history ending in today's demo totals: a bad month, then patching catches up */
 export function demoTrendDays(days = 90): VulnDay[] {
-  const today = DEMO.reduce((t, v) => ({ ...t, [v.severity]: t[v.severity] + 1, fixable: t.fixable + (v.hits.some((h) => h[2]) ? 1 : 0) }), { critical: 0, high: 0, medium: 0, low: 0, unknown: 0, fixable: 0 } as Record<Severity | 'fixable', number>)
+  const today = DEMO.reduce((t, v) => ({ ...t, [v.severity]: t[v.severity] + 1, fixable: t.fixable + (v.hits.some(fixable) ? 1 : 0) }), { critical: 0, high: 0, medium: 0, low: 0, unknown: 0, fixable: 0 } as Record<Severity | 'fixable', number>)
   const n = Math.min(days, 60)
   const out: VulnDay[] = []
   for (let i = n - 1; i >= 0; i--) {

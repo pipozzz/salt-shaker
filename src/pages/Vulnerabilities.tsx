@@ -1,10 +1,10 @@
 import { useVulnApi } from '../lib/vulnapi'
 import clsx from 'clsx'
-import { CalendarClock, ChevronRight, Download, ExternalLink, Play, RefreshCw, Search, Server, ShieldAlert, ShieldCheck, ShieldOff, Undo2, Wrench } from 'lucide-react'
+import { CalendarClock, ChevronRight, Download, ExternalLink, Play, PowerOff, RefreshCw, Search, Server, ShieldAlert, ShieldCheck, ShieldOff, Undo2, Wrench } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { demoVulns } from '../api/demo-vulns'
-import { vulns as serverVulns, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnSummary } from '../api/server'
+import { vulns as serverVulns, type FindingTotals, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnSummary } from '../api/server'
 import type { TargetType } from '../api/types'
 import { TargetField } from '../components/TargetField'
 import { VulnTrend } from '../components/VulnTrend'
@@ -14,6 +14,7 @@ import { useAutomationApi, useCanSchedule } from '../lib/automation'
 import { useAsync } from '../lib/hooks'
 import { download, findingsCsv } from '../lib/export'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../lib/inventory'
+import { actionable, findingFix, FIXES, KERNEL_LABEL, uncheckedKernel, vulnFix, type Fix, type KernelState, type KernelUse } from '../lib/kernel'
 import { useCan, useSession } from '../lib/session'
 import { useJob } from '../lib/useJob'
 
@@ -73,12 +74,37 @@ export function SeverityBadge({ severity, score }: { severity: Severity; score?:
   )
 }
 
-/** "3 critical · 12 high", worst first; the rest go in the tooltip. */
-export function CountsBadges({ counts }: { counts: SeverityCounts }) {
-  const shown = LEVELS.filter((l) => counts[l] > 0)
-  if (!shown.length) return <Badge tone="green">none known</Badge>
+/** Whether a package is the running kernel or another one, next to its version; nothing for everything else. */
+function KernelBadge({ kernel, className }: { kernel: KernelUse | null; className?: string }) {
+  // a server that is still on the version before sends none
+  if (!kernel) return null
+  const { label, title } = KERNEL_LABEL[kernel]
   return (
-    <span className="flex flex-wrap gap-1" title={shown.map((l) => `${counts[l]} ${SEVERITY[l].label.toLowerCase()}`).join(', ') + ` · ${counts.fixable} with a fix`}>
+    <Badge tone={kernel === 'running' ? 'accent' : 'zinc'} className={clsx('font-sans whitespace-nowrap', className)} title={title}>
+      {label}
+    </Badge>
+  )
+}
+
+/** The running kernel's release above a minion's findings, and why not all of its own vulnerabilities are among them. */
+function RunningKernel({ of: { kernel, ...state } }: { of: KernelState & Pick<VulnMinion, 'kernel'> }) {
+  if (!kernel) return null
+  const unchecked = uncheckedKernel(state)
+  return (
+    <p className="text-xs text-zinc-500 dark:text-zinc-400" data-testid="running-kernel">
+      Running kernel: <span className="font-mono text-zinc-700 dark:text-zinc-300">{kernel}</span>
+      {unchecked && `; ${unchecked}`}
+    </p>
+  )
+}
+
+/** "3 critical · 12 high", worst first; the rest go in the tooltip. */
+export function CountsBadges({ of: { counts, ...state } }: { of: KernelState & Pick<VulnMinion, 'counts'> }) {
+  const shown = LEVELS.filter((l) => counts[l] > 0)
+  const unchecked = uncheckedKernel(state)
+  if (!shown.length) return unchecked ? <Badge title={`But ${unchecked}`}>none known, kernel unchecked</Badge> : <Badge tone="green">none known</Badge>
+  return (
+    <span className="flex flex-wrap gap-1" title={shown.map((l) => `${counts[l]} ${SEVERITY[l].label.toLowerCase()}`).join(', ') + ` · ${counts.fixable} with a fix${inactive(counts) ? ` · ${inactive(counts)} only on a kernel not running` : ''}`}>
       {shown.slice(0, 2).map((l) => (
         <Badge key={l} tone={SEVERITY[l].tone}>
           {counts[l]} {SEVERITY[l].label.toLowerCase()}
@@ -86,6 +112,20 @@ export function CountsBadges({ counts }: { counts: SeverityCounts }) {
       ))}
       {shown.length > 2 && <Badge>+{shown.slice(2).reduce((n, l) => n + counts[l], 0)}</Badge>}
     </span>
+  )
+}
+
+/** "2,964 CVEs in 5,668 package findings", whatever the filters; for the whole report also what a finding is. Nothing when there are none. */
+function TotalsLine({ of: { cves, findings }, minion, className }: { of: FindingTotals; minion?: boolean; className?: string }) {
+  if (!findings) return null
+  return (
+    <p className={clsx('text-xs text-zinc-500 dark:text-zinc-400', className)} data-testid="finding-totals">
+      {minion ? 'On this minion' : 'In the whole report, whatever the filters'}:{' '}
+      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+        {cves.toLocaleString()} {cves === 1 ? 'CVE' : 'CVEs'} in {findings.toLocaleString()} package {findings === 1 ? 'finding' : 'findings'}
+      </span>
+      , accepted ones left out.{!minion && ' A finding is one vulnerability in one package version on one minion, a row in the CSV export.'}
+    </p>
   )
 }
 
@@ -109,11 +149,11 @@ function upgradeUrl(minions: string[], pkgs: string[]) {
 }
 
 /** The demo has no server to build the CSV, so it's made here, with the same filters. */
-function exportDemo(f: { severity?: string; fix: boolean; due?: (typeof DUES)[number]; q?: string }) {
+function exportDemo(f: { severity?: string; fix?: Fix; due?: (typeof DUES)[number]; q?: string }) {
   const q = (f.q ?? '').toLowerCase()
   const rows = demoVulns
     .findings()
-    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || r.fixed) && (!f.due || (!!r.dueAt && matchesDue(f.due, String(r.dueAt), Date.parse(String(r.dueAt)) <= Date.now()))) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
+    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || findingFix(r) === f.fix) && (!f.due || (!!r.dueAt && matchesDue(f.due, String(r.dueAt), Date.parse(String(r.dueAt)) <= Date.now()))) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
   download(`vulnerabilities-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv', findingsCsv(rows))
 }
 
@@ -202,7 +242,7 @@ export function VulnerabilitiesPage() {
   const VIEWS = ['minions', 'accepted', 'packages'] as const
   const view = VIEWS.find((v) => v === params.get('view')) ?? 'vulns'
   const filter = FILTERS.find((f) => f === params.get('severity')) ?? 'all'
-  const fixOnly = params.get('fix') === '1'
+  const fix = FIXES.find((f) => f === params.get('fix')) ?? null
   const due = DUES.find((d) => d === params.get('due')) ?? null
   const query = params.get('q') ?? ''
   const update = (changes: Record<string, string | null>) =>
@@ -246,30 +286,36 @@ export function VulnerabilitiesPage() {
   const list = (data?.vulns ?? []).filter(
     (v) =>
       (filter === 'all' || v.severity === filter) &&
-      (!fixOnly || v.fixable > 0) &&
+      (!fix || vulnFix(v) === fix) &&
       matchesDue(due, v.dueAt, v.overdue > 0) &&
       (!q || v.id.toLowerCase().includes(q) || v.cves.some((c) => c.toLowerCase().includes(q)) || v.packages.some((p) => p.toLowerCase().includes(q)) || v.summary.toLowerCase().includes(q)),
   )
   const minions = (data?.minions ?? [])
     .filter((m) => !q || m.minion.toLowerCase().includes(q) || (m.os ?? '').includes(q))
     .filter((m) => filter === 'all' || m.counts[filter] > 0)
-    .filter((m) => !fixOnly || m.counts.fixable > 0)
+    // a minion can have all of them: some vulnerabilities with a fix, some without, some on a kernel not running
+    .filter((m) => !fix || { 1: m.counts.fixable, 0: known(m.counts) - m.counts.fixable - inactive(m.counts), inactive: inactive(m.counts) }[fix] > 0)
     .filter((m) => !due || (due === 'overdue' ? m.overdue > 0 : m.dueSoon > 0))
     .sort((a, b) => worst(b.counts) - worst(a.counts) || a.minion.localeCompare(b.minion))
   const acceptedList = (data?.accepted ?? []).filter((a) => !q || a.id.toLowerCase().includes(q) || a.note.toLowerCase().includes(q) || a.packages.some((p) => p.toLowerCase().includes(q)))
   const changed = () => setReloads((n) => n + 1)
   const soon = (data?.accepted ?? []).filter((a) => a.expiresAt && expiresSoon(a.expiresAt)).length
-  const filterKey = `${view}|${filter}|${fixOnly}|${due}|${q}`
+  const filterKey = `${view}|${filter}|${fix}|${due}|${q}`
   const [paging, setPaging] = useState({ key: '', count: PAGE })
   const count = paging.key === filterKey ? paging.count : PAGE
 
   const all = data?.vulns ?? []
+  // a vulnerability with a fix on only some of its minions counts as one with a fix
+  const withFix = bySeverity(all.filter((v) => vulnFix(v) === '1'))
+  const withoutFix = bySeverity(all.filter((v) => vulnFix(v) === '0'))
+  const notRunning = bySeverity(all.filter((v) => vulnFix(v) === 'inactive'))
   const scanned = data?.minions.filter((m) => !m.error) ?? []
-  const affected = scanned.filter((m) => LEVELS.some((l) => m.counts[l] > 0)).length
+  const unchecked = scanned.filter(uncheckedKernel).length
+  const affected = scanned.filter((m) => known(m.counts) > 0).length
   const lastScan = data?.minions.reduce<string | null>((a, m) => (!a || m.scannedAt > a ? m.scannedAt : a), null)
   // the export has the filters of the page
-  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fixOnly, due: due ?? undefined, q: query || undefined }
-  const filtered = filter !== 'all' || fixOnly || !!due || !!query
+  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fix ?? undefined, due: due ?? undefined, q: query || undefined }
+  const filtered = filter !== 'all' || !!fix || !!due || !!query
   // fix deadlines, when the server sets them (FIX_DEADLINE_DAYS)
   const deadlines = LEVELS.flatMap((l) => (data?.deadlines?.[l] != null ? [[l, data.deadlines[l]] as const] : []))
   const overdueCount = all.filter((v) => v.overdue > 0).length
@@ -298,7 +344,7 @@ export function VulnerabilitiesPage() {
                   Export CSV
                 </Button>
               ) : (
-                <ButtonLink href={serverVulns.exportUrl(exportFilter)} download icon={<Download className="size-4" />} title={filtered ? 'Exports the findings the filters match' : 'Every finding, one row per minion and package'}>
+                <ButtonLink href={serverVulns.exportUrl(exportFilter)} download icon={<Download className="size-4" />} title={filtered ? 'Exports the findings the filters match' : 'Every finding, one row each'}>
                   Export CSV
                 </ButtonLink>
               )
@@ -383,10 +429,19 @@ export function VulnerabilitiesPage() {
 
       {data && data.minions.length > 0 && (
         <>
-          <div className={clsx('mb-6 grid grid-cols-2 gap-3', deadlines.length ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
-            <Stat label="Critical" value={all.filter((v) => v.severity === 'critical').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'critical') ? 'red' : 'zinc'} />
-            <Stat label="High" value={all.filter((v) => v.severity === 'high').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'high') ? 'amber' : 'zinc'} />
-            <Stat label="With a fix available" value={all.filter((v) => v.fixable > 0).length} icon={<Wrench />} tone="accent" hint={`of ${all.length} known`} />
+          <div className={clsx('mb-6 grid grid-cols-2 gap-3', ['lg:grid-cols-3', 'lg:grid-cols-4', 'lg:grid-cols-5'][Number(deadlines.length > 0) + Number(notRunning.total > 0)])}>
+            <Stat label="Fix available" value={withFix.total} icon={<Wrench />} tone={withFix.critical ? 'red' : withFix.high ? 'amber' : 'accent'} hint={`${withFix.critical} critical · ${withFix.high} high`} />
+            {/* grey however severe: there is nothing to upgrade to */}
+            <Stat label="No fix yet" value={withoutFix.total} icon={<ShieldAlert />} tone="zinc" hint={`${withoutFix.critical} critical · ${withoutFix.high} high`} />
+            {notRunning.total > 0 && (
+              <Stat
+                label="Kernel not running"
+                value={notRunning.total}
+                icon={<PowerOff />}
+                tone="zinc"
+                hint={<span title="Only in installed kernels that their minions weren't running when they were scanned, with a fix or without">{`${notRunning.critical} critical · ${notRunning.high} high`}</span>}
+              />
+            )}
             {deadlines.length > 0 && (
               <Stat
                 label="Past fix deadline"
@@ -402,6 +457,8 @@ export function VulnerabilitiesPage() {
             )}
             <Stat label="Minions affected" value={`${affected}/${scanned.length}`} icon={<Server />} tone="zinc" hint={data.minions.length > scanned.length ? `${data.minions.length - scanned.length} not covered` : undefined} />
           </div>
+          {/* a server that is still on the version before sends no totals */}
+          {data.totals && <TotalsLine of={data.totals} className="-mt-3 mb-6" />}
 
           {(trend.data?.days.length ?? 0) >= 2 && (
             <Card className="mb-6">
@@ -431,10 +488,12 @@ export function VulnerabilitiesPage() {
               {view !== 'accepted' && view !== 'packages' && (
                 <>
                   <Tabs value={filter} onChange={(f) => update({ severity: f === 'all' ? null : f })} items={FILTERS.map((f) => ({ value: f, label: f === 'all' ? 'All' : SEVERITY[f].label }))} />
-                  <label className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">
-                    <input type="checkbox" checked={fixOnly} onChange={(e) => update({ fix: e.target.checked ? '1' : null })} className="accent-accent-600" />
-                    Fix available
-                  </label>
+                  <Select value={fix ?? ''} onChange={(e) => update({ fix: e.target.value || null })} aria-label="Fix availability" className="sm:w-48">
+                    <option value="">Any fix status</option>
+                    <option value="1">Fix available</option>
+                    <option value="0">No fix yet</option>
+                    <option value="inactive">Kernel not running</option>
+                  </Select>
                   {deadlines.length > 0 && (
                     <Select value={due ?? ''} onChange={(e) => update({ due: e.target.value || null })} aria-label="Fix deadline" className="sm:w-48">
                       <option value="">Any deadline</option>
@@ -461,7 +520,7 @@ export function VulnerabilitiesPage() {
                 <VulnTable list={list.slice(0, count)} deadlines={deadlines.length > 0} canUpgrade={canUpgrade} canAccept={canAccept} onChanged={changed} />
               ) : (
                 <Empty icon={<ShieldCheck />} title={all.length ? 'Nothing matches' : 'No known vulnerabilities'}>
-                  {all.length ? 'Try a different filter.' : 'OSV.dev knows of no vulnerability in the installed package versions.'}
+                  {all.length ? 'Try a different filter.' : `OSV.dev knows of no vulnerability in the installed package versions.${unchecked ? ` That says nothing about the running kernel of ${unchecked} ${unchecked === 1 ? 'minion' : 'minions'}, which isn't checked.` : ''}`}
                 </Empty>
               )
             ) : minions.length ? (
@@ -510,6 +569,13 @@ export function VulnerabilitiesPage() {
 
 /** An inventory older than a week misses what was installed or upgraded since. */
 const isStale = (at: string) => Date.now() - Date.parse(at) > 7 * 86400_000
+
+/** all of a minion's vulnerabilities, with and without a fix */
+const known = (c: SeverityCounts) => LEVELS.reduce((n, l) => n + c[l], 0)
+/** those only on a kernel that isn't running; a server that is still on the version before doesn't count them */
+const inactive = (c: SeverityCounts) => c.inactive ?? 0
+
+const bySeverity = (list: VulnSummary[]) => ({ total: list.length, critical: list.filter((v) => v.severity === 'critical').length, high: list.filter((v) => v.severity === 'high').length })
 
 const worst = (c: SeverityCounts) => c.critical * 1e6 + c.high * 1e4 + c.medium * 100 + c.low
 
@@ -563,11 +629,14 @@ function VulnRow({ v, deadlines, open, onToggle, canUpgrade, ...accept }: { v: V
         <td className="px-3 py-2.5">
           <VulnLink v={v} />
         </td>
-        <td className="px-3 py-2.5 font-mono text-xs">{v.packages.join(', ')}</td>
+        <td className="px-3 py-2.5 font-mono text-xs">
+          <span className="mr-1.5">{v.packages.join(', ')}</span>
+          <KernelBadge kernel={v.kernel} />
+        </td>
         <td className="hidden max-w-md px-3 py-2.5 text-xs text-zinc-600 lg:table-cell dark:text-zinc-400">{v.summary}</td>
         <td className={clsx('px-3 py-2.5 whitespace-nowrap', !deadlines && 'pr-4')}>
           <Badge>{v.minions}</Badge>
-          <span className="ml-1.5 text-xs text-zinc-500 dark:text-zinc-400">{v.fixable === v.minions ? 'fix available' : v.fixable ? `${v.fixable} with a fix` : 'no fix yet'}</span>
+          <span className="ml-1.5 text-xs text-zinc-500 dark:text-zinc-400">{v.fixable === v.minions ? 'fix available' : v.fixable ? `${v.fixable} with a fix` : vulnFix(v) === 'inactive' ? 'not counted as fixable' : 'no fix yet'}</span>
         </td>
         {deadlines && (
           <td className="px-3 py-2.5 pr-4 text-xs">
@@ -593,7 +662,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
   const [accepting, setAccepting] = useState(false)
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
-  const fixable = data.minions.filter((m) => m.fixed)
+  const fixable = data.minions.filter(actionable)
   const anyDue = data.minions.some((m) => m.dueAt)
   return (
     <div className="space-y-3">
@@ -609,7 +678,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
         </thead>
         <tbody>
           {data.minions.map((m) => (
-            <tr key={`${m.minion}|${m.package}`}>
+            <tr key={`${m.minion}|${m.package}|${m.version}`}>
               <td className="py-1 pr-3">
                 <Link to={`/minions/${encodeURIComponent(m.minion)}`} className="font-mono font-medium hover:text-accent-600">
                   {m.minion}
@@ -617,6 +686,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
               </td>
               <td className="py-1 pr-3 font-mono text-zinc-600 dark:text-zinc-400" title={m.binaries.length ? `Installed: ${m.binaries.join(', ')}` : undefined}>
                 {m.package} {m.version}
+                <KernelBadge kernel={m.kernel} className="ml-1.5" />
               </td>
               <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{m.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
               {anyDue && (
@@ -896,7 +966,7 @@ function MinionRow({ m, open, onToggle }: { m: VulnMinion; open: boolean; onTogg
         </td>
         <td className="px-3 py-2.5 font-mono font-medium">{m.minion}</td>
         <td className="px-3 py-2.5 text-zinc-600 dark:text-zinc-400">{m.os ?? '—'}</td>
-        <td className="px-3 py-2.5">{m.error ? <span className="text-xs text-zinc-500 dark:text-zinc-400">{m.error}</span> : <CountsBadges counts={m.counts} />}</td>
+        <td className="px-3 py-2.5">{m.error ? <span className="text-xs text-zinc-500 dark:text-zinc-400">{m.error}</span> : <CountsBadges of={m} />}</td>
         <td className="hidden px-3 py-2.5 text-zinc-600 tabular-nums sm:table-cell dark:text-zinc-400">
           {m.error ? '' : m.counts.fixable}
           {!m.error && m.overdue > 0 && <span className="ml-1.5 text-xs font-medium whitespace-nowrap text-red-700 dark:text-red-400">{m.overdue} overdue</span>}
@@ -944,7 +1014,7 @@ export function MinionVulnerabilities({ id }: { id: string }) {
   return (
     <div className="space-y-3 p-4">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        {m.error ? <span className="text-zinc-500 dark:text-zinc-400">{m.error}</span> : <CountsBadges counts={m.counts} />}
+        {m.error ? <span className="text-zinc-500 dark:text-zinc-400">{m.error}</span> : <CountsBadges of={m} />}
         <span className="text-xs text-zinc-500 dark:text-zinc-400">
           {m.os && `${m.os} · `}
           <Link to={`/jobs/${m.jid}`} className={clsx('hover:text-accent-600', isStale(m.scannedAt) && 'font-medium text-amber-700 dark:text-amber-400')}>
@@ -956,6 +1026,8 @@ export function MinionVulnerabilities({ id }: { id: string }) {
           All minions →
         </Link>
       </div>
+      <TotalsLine of={m} minion />
+      {!m.error && <RunningKernel of={m} />}
       {!m.error && <FindingsTable findings={data.findings} />}
     </div>
   )
@@ -966,7 +1038,13 @@ function Findings({ minion }: { minion: string }) {
   const { data, error } = useAsync(() => vulns.minion(minion), [vulns, minion])
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
-  return <FindingsTable findings={data.findings} />
+  return (
+    <div className="space-y-2">
+      <TotalsLine of={data.minion} minion />
+      <RunningKernel of={data.minion} />
+      <FindingsTable findings={data.findings} />
+    </div>
+  )
 }
 
 function FindingsTable({ findings }: { findings: VulnFinding[] }) {
@@ -985,7 +1063,7 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
       </thead>
       <tbody>
         {findings.map((f) => (
-          <tr key={`${f.id}|${f.package}`} className="align-top">
+          <tr key={`${f.id}|${f.package}|${f.version}`} className="align-top">
             <td className="py-1 pr-3">
               <SeverityBadge severity={f.severity} score={f.score} />
             </td>
@@ -994,6 +1072,7 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
             </td>
             <td className="py-1 pr-3 font-mono text-zinc-600 dark:text-zinc-400">
               {f.package} {f.version}
+              <KernelBadge kernel={f.kernel} className="ml-1.5" />
             </td>
             <td className={clsx('py-1 font-mono text-zinc-600 dark:text-zinc-400', anyDue && 'pr-3')}>{f.fixed ?? <span className="font-sans text-zinc-500">no fix yet</span>}</td>
             {anyDue && (
@@ -1029,6 +1108,7 @@ export function MinionPackagesList({ id }: { id: string }) {
   const needle = q.trim().toLowerCase()
   const list = data.packages.filter((p) => (!onlyVulnerable || p.vulns > 0) && (!needle || p.name.toLowerCase().includes(needle) || p.binaries.some((b) => b.toLowerCase().includes(needle))))
   const vulnerable = data.packages.filter((p) => p.vulns > 0).length
+  const runningKernel = data.packages.find((p) => p.kernel === 'running' && p.vulns > 0)
   return (
     <div>
       <div className="flex flex-wrap items-center gap-3 border-b border-zinc-100 p-3 dark:border-zinc-800">
@@ -1063,7 +1143,10 @@ export function MinionPackagesList({ id }: { id: string }) {
                     <span className="font-mono font-medium">{p.name}</span>
                     {p.binaries.some((b) => b !== p.name) && <div className="font-mono text-xs text-zinc-500 dark:text-zinc-400">{p.binaries.join(', ')}</div>}
                   </td>
-                  <td className="px-3 py-2 font-mono text-xs">{p.version}</td>
+                  <td className="px-3 py-2 font-mono text-xs">
+                    {p.version}
+                    <KernelBadge kernel={p.kernel} className="ml-1.5" />
+                  </td>
                   <td className="px-3 py-2 pr-4">
                     {p.worst ? (
                       <Link to={`/minions/${encodeURIComponent(id)}?tab=vulns`} className="inline-flex items-center gap-1.5 hover:opacity-80">
@@ -1073,6 +1156,13 @@ export function MinionPackagesList({ id }: { id: string }) {
                           {p.fixable > 0 && `, ${p.fixable} with a fix`}
                         </span>
                       </Link>
+                    ) : p.kernel === 'running' && data.kernelChecked === false ? (
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400" title={`Not known: ${uncheckedKernel({ kernelInstalled: true, kernelChecked: false })}`}>
+                        not checked
+                      </span>
+                    ) : p.kernel === 'running' && runningKernel ? (
+                      // its findings are under the package that advisories name, such as the source of a signed image
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">listed under {runningKernel.name}</span>
                     ) : (
                       <span className="text-xs text-zinc-500 dark:text-zinc-400">none known</span>
                     )}

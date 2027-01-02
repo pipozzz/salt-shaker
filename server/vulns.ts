@@ -1,7 +1,9 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, like, sql } from 'drizzle-orm'
 import { INVENTORY_MARKER } from '../src/lib/inventory'
+import { actionable, type KernelUse } from '../src/lib/kernel'
 import { compareVersions } from '../src/lib/pkgversion'
 import type { Db, Schema } from './db'
+import { kernelsOf, runningKernel } from './kernel'
 import { sees, type Visible } from './visible'
 
 /*
@@ -24,6 +26,8 @@ export interface Package {
 export interface Inventory {
   os: { id: string; versionId: string; version: string }
   ecosystem: string | null
+  /** the running kernel's release (uname -r); null in scans from before the script printed it */
+  kernel: string | null
   packages: Package[]
 }
 
@@ -31,10 +35,12 @@ export interface Inventory {
 export function parseInventory(out: unknown): Inventory | null {
   if (typeof out !== 'string') return null
   let os: Inventory['os'] | null = null
+  let kernel: string | null = null
   const pkgs = new Map<string, Package>()
   for (const line of out.split('\n')) {
     const f = line.replace(/\r$/, '').split('\t')
     if (f[0] === 'os' && !os) os = { id: f[1] ?? '', versionId: f[2] ?? '', version: f[3] ?? '' }
+    else if (f[0] === 'kernel') kernel ??= f[1]?.trim() || null
     else if (f[0] === 'pkg' && f[1] && f[2]) {
       const key = `${f[1]}\0${f[2]}`
       const p = pkgs.get(key) ?? { name: f[1], version: f[2], binaries: [] }
@@ -43,7 +49,7 @@ export function parseInventory(out: unknown): Inventory | null {
     }
   }
   if (!os) return null
-  return { os, ecosystem: ecosystemFor(os.id, os.versionId, os.version), packages: [...pkgs.values()] }
+  return { os, ecosystem: ecosystemFor(os.id, os.versionId, os.version), kernel, packages: [...pkgs.values()] }
 }
 
 /** The OSV ecosystem of a distribution release, from /etc/os-release; null if OSV doesn't cover it. */
@@ -122,12 +128,18 @@ interface OsvRecord {
 
 const DISTRO_RATING: Record<string, Severity> = { critical: 'critical', important: 'high', high: 'high', moderate: 'medium', medium: 'medium', low: 'low', negligible: 'low', unimportant: 'low' }
 
-/** Bumped when vulnInfo() changes, so cached records are read from OSV.dev again. */
+/** Bumped when vulnInfo() needs something the cached records lack, so they're read from OSV.dev again. */
 const INFO_VERSION = 1
+
+/** The CVE ids a record names or, when it names none, the one in its own id, as in UBUNTU-CVE-2024-2511. */
+function cvesOf(named: string[], id: string): string[] {
+  const inId = id.match(/-(CVE-\d+-\d+)$/)?.[1]
+  return named.length || !inId ? named : [inId]
+}
 
 /** The parts of an OSV record we keep, with one severity for it. */
 export function vulnInfo(r: OsvRecord): VulnInfo {
-  const cves = [...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))]
+  const cves = cvesOf([...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))], r.id)
   const vector = r.severity?.find((s) => s.type === 'CVSS_V3')?.score
   const score = vector ? cvss3Score(vector) : null
   // the distribution's own rating first: it accounts for how the package is built and used there
@@ -183,21 +195,23 @@ export class OsvClient {
 
   /** The vulnerabilities affecting each package version, in the order asked. */
   async query(queries: OsvQuery[]): Promise<OsvRef[][]> {
-    const out: OsvRef[][] = []
+    const out: OsvRef[][] = queries.map(() => [])
     for (let i = 0; i < queries.length; i += 1000) {
-      const chunk = queries.slice(i, i + 1000)
-      const body = { queries: chunk.map((q) => ({ package: { name: q.name, ecosystem: q.ecosystem }, version: q.version })) }
-      const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
-      for (const [j, r] of res.results.entries()) {
-        const refs = [...(r.vulns ?? [])]
-        // a package with very many vulnerabilities is paged; the rest comes from the single query
-        let token = r.next_page_token
-        while (token) {
-          const more = await this.post<{ vulns?: { id: string; modified?: string }[]; next_page_token?: string }>('/v1/query', { ...body.queries[j], page_token: token })
-          refs.push(...(more.vulns ?? []).map((v) => ({ id: v.id, modified: v.modified ?? '' })))
-          token = more.next_page_token
+      let ask: { at: number; page_token?: string }[] = queries.slice(i, i + 1000).map((_, j) => ({ at: i + j }))
+      while (ask.length) {
+        const body = { queries: ask.map(({ at, page_token }) => ({ package: { name: queries[at].name, ecosystem: queries[at].ecosystem }, version: queries[at].version, page_token })) }
+        const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
+        // a missing answer isn't "no vulnerabilities", and would be cached as that
+        if (res.results.length !== ask.length) throw new Error(`OSV.dev answered for ${res.results.length} of ${ask.length} packages`)
+        // a package with very many vulnerabilities is paged: ask again for just those. Not from
+        // /v1/query, which answers with the full records instead of their ids
+        const more: typeof ask = []
+        for (const [j, r] of res.results.entries()) {
+          const { at } = ask[j]
+          out[at].push(...(r.vulns ?? []))
+          if (r.next_page_token) more.push({ at, page_token: r.next_page_token })
         }
-        out.push(refs)
+        ask = more
       }
     }
     return out
@@ -217,6 +231,11 @@ export interface Finding {
   binaries: string[]
   /** the first version with the fix, when there is one */
   fixed: string | null
+  /**
+   * Whether the package is the running kernel, another one or none; null for everything else. For
+   * another one it's about this vulnerability: `unmatched` when the running kernel may have it too.
+   */
+  kernel: KernelUse | null
 }
 
 export interface MinionVulns {
@@ -226,6 +245,14 @@ export interface MinionVulns {
   /** e.g. "debian 12" */
   os: string | null
   ecosystem: string | null
+  /**
+   * The running kernel's release; whether an installed package provides it, and whether its own
+   * vulnerabilities are among the findings (see runningKernel). Null when the scan doesn't tell, and
+   * the last two also on systems whose kernels aren't told apart.
+   */
+  kernel: string | null
+  kernelInstalled: boolean | null
+  kernelChecked: boolean | null
   packages: number
   /** why the minion has no results: the scan failed or OSV doesn't cover its OS */
   error: string | null
@@ -288,7 +315,7 @@ export function withoutAccepted(report: VulnReport, accepted: Map<string, Accept
 
 export type VulnTotals = Record<Severity, number> & { fixable: number; minions: number; affected: number }
 
-/** Distinct vulnerabilities by severity and with a fix, and how many scanned minions have any. */
+/** Distinct vulnerabilities by severity and with a fix to install, and how many scanned minions have any. */
 export function vulnTotals(report: VulnReport): VulnTotals {
   const seen = new Map<string, Severity>()
   const fixable = new Set<string>()
@@ -300,7 +327,7 @@ export function vulnTotals(report: VulnReport): VulnTotals {
     if (m.findings.length) affected++
     for (const f of m.findings) {
       seen.set(f.vuln.id, f.vuln.severity)
-      if (f.fixed) fixable.add(f.vuln.id)
+      if (actionable(f)) fixable.add(f.vuln.id)
     }
   }
   const t = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0, fixable: fixable.size, minions, affected }
@@ -583,8 +610,9 @@ export class VulnService {
   /**
    * Keeps vuln_fix in step with the report: a fixable vulnerability seen on a minion for the first
    * time starts its clock, one a successful scan no longer finds there (upgraded, or the fix
-   * withdrawn) stops it, and so does a minion dropping out of the report. A failed scan changes
-   * nothing, nor does a report built while OSV.dev couldn't be reached.
+   * withdrawn, or only in a kernel that no longer runs) stops it, and so does a minion dropping out of
+   * the report. A failed scan changes nothing, nor does a report built while OSV.dev couldn't be
+   * reached.
    */
   private async track(report: VulnReport) {
     if (report.error || report === this.tracked) return
@@ -601,7 +629,7 @@ export class VulnService {
       scanned.add(m.minion)
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        if (!f.fixed || want.has(k)) continue
+        if (!actionable(f) || want.has(k)) continue
         want.add(k)
         if (!have.has(k)) added.push({ vulnId: f.vuln.id, minion: m.minion, since })
       }
@@ -644,7 +672,7 @@ export class VulnService {
     for (const m of report.minions) {
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        const row = f.fixed ? fixes.get(k) : undefined
+        const row = actionable(f) ? fixes.get(k) : undefined
         const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
         if (due) out.set(k, due)
       }
@@ -682,7 +710,7 @@ export class VulnService {
       if (m.error) continue
       for (const f of m.findings) {
         const k = `${f.vuln.id}|${m.minion}`
-        const row = f.fixed && !seen.has(k) ? fixes.get(k) : undefined
+        const row = actionable(f) && !seen.has(k) ? fixes.get(k) : undefined
         const due = row && fixDueAt(this.fixDeadlines, f.vuln.severity, row.since)
         if (!row || !due) continue
         seen.add(k)
@@ -725,14 +753,26 @@ export class VulnService {
     if (!inv) return null
     const byPkg = new Map<string, Finding[]>()
     for (const f of m.findings) byPkg.set(`${f.package}\0${f.version}`, [...(byPkg.get(`${f.package}\0${f.version}`) ?? []), f])
+    // another kernel has one label here, and counts when any of its findings does: also of the accepted
+    // ones, which are left out of the numbers only
+    const kernels = m.kernelChecked === null ? null : kernelsOf(inv)
+    const labels = new Map<string, KernelUse | null>()
+    for (const f of got.all?.minions.find((x) => x.minion === minion)?.findings ?? []) {
+      const at = `${f.package}\0${f.version}`
+      if (labels.get(at) !== 'unmatched') labels.set(at, f.kernel)
+    }
+    const label = (p: Package): KernelUse | null => {
+      const use = kernels?.of(p) ?? null
+      return use === 'other' ? (labels.get(`${p.name}\0${p.version}`) ?? (m.kernelChecked ? 'not-running' : 'unmatched')) : use
+    }
     const packages = inv.packages
       .map((p) => {
         const found = byPkg.get(`${p.name}\0${p.version}`) ?? []
         const worst = found.reduce<Severity | null>((w, f) => (!w || SEVERITIES.indexOf(f.vuln.severity) < SEVERITIES.indexOf(w) ? f.vuln.severity : w), null)
-        return { name: p.name, version: p.version, binaries: [...p.binaries].sort(), vulns: found.length, fixable: found.filter((f) => f.fixed).length, worst }
+        return { name: p.name, version: p.version, binaries: [...p.binaries].sort(), kernel: label(p), vulns: found.length, fixable: found.filter(actionable).length, worst }
       })
       .sort((a, b) => a.name.localeCompare(b.name))
-    return { updating: got.updating, minion: m.minion, os: m.os, scannedAt: m.scannedAt, packages }
+    return { updating: got.updating, minion: m.minion, os: m.os, kernelChecked: m.kernelChecked, scannedAt: m.scannedAt, packages }
   }
 
   async packages(q: string, limit = 200, visible: Visible = null) {
@@ -927,7 +967,8 @@ export class VulnService {
       const have = new Set<string>()
       for (const r of rows) {
         const data = JSON.parse(r.data) as VulnInfo & { v?: number }
-        infos.set(r.id, data)
+        // cached before CVEs were read from ids
+        infos.set(r.id, { ...data, cves: cvesOf(data.cves, r.id) })
         if (r.modified === refs.get(r.id) && data.v === INFO_VERSION) have.add(r.id)
       }
       for (const id of c) if (!have.has(id)) missing.push(id)
@@ -950,6 +991,23 @@ export class VulnService {
       if (failures.length && !error) error = `Couldn't fetch ${failures.length} of ${missing.length} vulnerability records from OSV.dev: ${failures[0]}`
     }
 
+    // the vulnerabilities listed for a running kernel, which many minions have in common
+    const listed = new Map<string, Set<string>>()
+    const answer = (eco: string, p: Package) => {
+      const k = `${eco}|${p.name}|${p.version}`
+      const refs = known.get(k)
+      if (refs && !listed.has(k)) listed.set(k, new Set(refs.flatMap((r) => (infos.has(r.id) ? [r.id] : []))))
+      return listed.get(k)
+    }
+
+    // the latest version that anything is fixed in, for the packages that a running kernel comes from
+    const newest = new Map<string, string | undefined>()
+    const newestFix = (eco: string, name: string) => {
+      const k = `${eco}|${name}`
+      if (!newest.has(k)) newest.set(k, [...infos.values()].reduce<string | undefined>((max, { fixed: { [k]: v } }) => (v && (!max || compareVersions(eco, v, max) > 0) ? v : max), undefined))
+      return newest.get(k)
+    }
+
     let unchecked = 0
     const minions: MinionVulns[] = []
     for (const [n, { scan, inventory, error: scanError }] of inventories.entries()) {
@@ -957,10 +1015,22 @@ export class VulnService {
       minions.push(matchMinion(scan, inventory, scanError))
     }
     function matchMinion(scan: ScanRef, inventory: Inventory | null, scanError: string | null): MinionVulns {
-      const base = { minion: scan.minion, jid: scan.jid, scannedAt: scan.startedAt, os: inventory ? `${inventory.os.id} ${inventory.os.versionId}`.trim() : null, ecosystem: inventory?.ecosystem ?? null, packages: inventory?.packages.length ?? 0 }
+      const eco = inventory?.ecosystem ?? null
+      const kernels = inventory && eco ? kernelsOf(inventory) : null
+      const running = kernels && runningKernel(eco!, kernels.running, (p) => answer(eco!, p), (name) => newestFix(eco!, name))
+      const base = {
+        minion: scan.minion,
+        jid: scan.jid,
+        scannedAt: scan.startedAt,
+        os: inventory ? `${inventory.os.id} ${inventory.os.versionId}`.trim() : null,
+        ecosystem: eco,
+        kernel: inventory?.kernel ?? null,
+        kernelInstalled: kernels && kernels.running.length > 0,
+        kernelChecked: running && running.checked,
+        packages: inventory?.packages.length ?? 0,
+      }
       if (!inventory) return { ...base, error: scanError, findings: [] }
-      if (!inventory.ecosystem) return { ...base, error: `OSV.dev has no vulnerability data for ${base.os || 'this OS'}`, findings: [] }
-      const eco = inventory.ecosystem
+      if (!eco) return { ...base, error: `OSV.dev has no vulnerability data for ${base.os || 'this OS'}`, findings: [] }
       const findings: Finding[] = []
       for (const p of inventory.packages) {
         const list = known.get(`${eco}|${p.name}|${p.version}`)
@@ -968,10 +1038,12 @@ export class VulnService {
           unchecked++
           continue
         }
+        const use = kernels?.of(p) ?? null
         for (const ref of list) {
           const vuln = infos.get(ref.id)
           if (!vuln) continue
-          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null })
+          const kernel = use === 'other' ? (running!.settles(vuln) ? 'not-running' : 'unmatched') : use
+          findings.push({ vuln, package: p.name, version: p.version, binaries: p.binaries, fixed: vuln.fixed[`${eco}|${p.name}`] ?? null, kernel })
         }
       }
       return { ...base, error: null, findings }
@@ -993,14 +1065,18 @@ export function packReport(report: VulnReport): string {
     ...m,
     findings: findings.map((f) => {
       vulns[f.vuln.id] = f.vuln
-      return [f.vuln.id, f.package, f.version, f.binaries, f.fixed] as const
+      return [f.vuln.id, f.package, f.version, f.binaries, f.fixed, f.kernel] as const
     }),
   }))
   return JSON.stringify({ builtAt: report.builtAt, error: report.error, unchecked: report.unchecked, vulns, minions })
 }
 
 export function unpackReport(data: string): VulnReport {
-  type Packed = { builtAt: string; error: string | null; unchecked: number; vulns: Record<string, VulnInfo>; minions: Array<Omit<MinionVulns, 'findings' | 'scannedAt'> & { scannedAt: string; findings: [string, string, string, string[], string | null][] }> }
+  // what was saved before kernels were told apart has nothing about them
+  type Kernels = Partial<Pick<MinionVulns, 'kernel' | 'kernelInstalled' | 'kernelChecked'>>
+  type PackedFinding = [id: string, pkg: string, version: string, binaries: string[], fixed: string | null, kernel?: KernelUse | null]
+  type PackedMinion = Omit<MinionVulns, 'findings' | 'scannedAt' | keyof Kernels> & Kernels & { scannedAt: string; findings: PackedFinding[] }
+  type Packed = { builtAt: string; error: string | null; unchecked: number; vulns: Record<string, VulnInfo>; minions: PackedMinion[] }
   const p = JSON.parse(data) as Packed
   return {
     builtAt: new Date(p.builtAt),
@@ -1008,23 +1084,48 @@ export function unpackReport(data: string): VulnReport {
     unchecked: p.unchecked,
     minions: p.minions.map((m) => ({
       ...m,
+      kernel: m.kernel ?? null,
+      kernelInstalled: m.kernelInstalled ?? null,
+      kernelChecked: m.kernelChecked ?? null,
       scannedAt: new Date(m.scannedAt),
-      findings: m.findings.filter(([id]) => p.vulns[id]).map(([id, pkg, version, binaries, fixed]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed })),
+      findings: m.findings.filter(([id]) => p.vulns[id]).map(([id, pkg, version, binaries, fixed, kernel = null]) => ({ vuln: p.vulns[id], package: pkg, version, binaries, fixed, kernel })),
     })),
   }
 }
 
+/**
+ * A minion's vulnerabilities by severity, how many have a fix to install, and how many are only in
+ * kernels that aren't running; the rest have no fix yet.
+ */
 export function severityCounts(findings: Finding[]) {
   const counts = Object.fromEntries(SEVERITIES.map((s) => [s, 0])) as Record<Severity, number>
   const seen = new Set<string>()
-  let fixable = 0
+  // in any of the packages it's in, as the list of vulnerabilities counts it
+  const fixable = new Set<string>()
+  const elsewhere = new Set<string>()
   for (const f of findings) {
+    if (actionable(f)) fixable.add(f.vuln.id)
+    if (f.kernel !== 'not-running') elsewhere.add(f.vuln.id)
     if (seen.has(f.vuln.id)) continue
     seen.add(f.vuln.id)
     counts[f.vuln.severity]++
-    if (f.fixed) fixable++
   }
-  return { ...counts, fixable }
+  return { ...counts, fixable: fixable.size, inactive: seen.size - elsewhere.size }
+}
+
+/**
+ * The distinct CVEs on these minions, and the findings. A finding is one vulnerability in one package
+ * version on one minion, a row of the CSV export, so two installed kernels or two minions repeat a CVE.
+ * An advisory can cover several CVEs; a record that names none counts as one, by its own id.
+ */
+export function findingTotals(minions: Pick<MinionVulns, 'findings'>[]) {
+  const cves = new Set<string>()
+  let findings = 0
+  for (const m of minions) {
+    findings += m.findings.length
+    for (const { vuln } of m.findings) for (const id of vuln.cves.length ? vuln.cves : [vuln.id]) cves.add(id)
+  }
+  return { cves: cves.size, findings }
 }
 
 /** What a scheduled scan found on the minions that answered it: its notification and summary. */
@@ -1035,22 +1136,29 @@ export interface VulnScanSummary {
   affected: number
   critical: number
   high: number
-  /** critical and high vulnerabilities with a fixed version available */
+  /** critical and high vulnerabilities with a fixed version to install */
   fixable: number
+  /** critical and high ones only in kernels that aren't running, which are in none of the above */
+  inactive?: number
   noreturn: number
 }
 
 export function vulnScanSummary(report: VulnReport, jid: string, expected: number): VulnScanSummary {
   const mine = report.minions.filter((m) => m.jid === jid)
-  const serious = new Map<string, { severity: Severity; fixed: boolean }>()
+  const serious = new Map<string, { severity: Severity; fixable: boolean }>()
+  const inactive = new Set<string>()
   let affected = 0
   for (const m of mine) {
     let hit = false
     for (const f of m.findings) {
       if (f.vuln.severity !== 'critical' && f.vuln.severity !== 'high') continue
+      if (f.kernel === 'not-running') {
+        inactive.add(f.vuln.id)
+        continue
+      }
       hit = true
       const prev = serious.get(f.vuln.id)
-      serious.set(f.vuln.id, { severity: f.vuln.severity, fixed: !!prev?.fixed || !!f.fixed })
+      serious.set(f.vuln.id, { severity: f.vuln.severity, fixable: !!prev?.fixable || actionable(f) })
     }
     if (hit) affected++
   }
@@ -1061,7 +1169,8 @@ export function vulnScanSummary(report: VulnReport, jid: string, expected: numbe
     affected,
     critical: all.filter((v) => v.severity === 'critical').length,
     high: all.filter((v) => v.severity === 'high').length,
-    fixable: all.filter((v) => v.fixed).length,
+    fixable: all.filter((v) => v.fixable).length,
+    inactive: [...inactive].filter((id) => !serious.has(id)).length,
     noreturn: Math.max(0, expected - mine.length),
   }
 }

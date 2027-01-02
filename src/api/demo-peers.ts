@@ -21,7 +21,7 @@ const list: Array<Peer & { summary?: InstanceSummary; error?: string }> = [
 
 function self(): InstanceSummary {
   const { up, down } = demoMinionStatus()
-  return { name: 'demo', version: 'demo', url: window.location.origin, minions: { accepted: up.length + down.length, notAnswering: down.length }, pendingKeys: 2, failedJobs: 3, vulns: { critical: 3, high: 7 }, waitingApproval: 1 }
+  return { name: 'demo', version: 'demo', url: window.location.origin, minions: { accepted: up.length + down.length, notAnswering: down.length }, pendingKeys: 2, failedJobs: 3, vulns: { critical: 1, high: 4 }, waitingApproval: 1 }
 }
 
 export const demoPeers: typeof peers = {

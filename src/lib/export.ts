@@ -1,5 +1,6 @@
 import { toCsv } from './csv'
 import type { Grains } from '../api/types'
+import { KERNEL_LABEL, type KernelUse } from './kernel'
 import { isFailure, stateSummary } from './states'
 
 /** Minions to run again after a job: those whose return failed, then those that never returned. */
@@ -104,14 +105,15 @@ export interface FindingRow {
   summary: string
   /** the fix deadline, when its severity has one */
   dueAt?: string | Date | null
+  kernel: KernelUse | null
 }
 
-/** Every vulnerability found, one row per minion and package, for spreadsheets and ticketing. */
+/** Every finding, one row each, for spreadsheets and ticketing. */
 export function findingsCsv(rows: FindingRow[]) {
-  const out: unknown[][] = [['minion', 'os', 'package', 'installed_packages', 'installed_version', 'vulnerability', 'cves', 'severity', 'cvss', 'fixed_in', 'fix_due', 'summary', 'inventory_at']]
+  const out: unknown[][] = [['minion', 'os', 'package', 'installed_packages', 'installed_version', 'vulnerability', 'cves', 'severity', 'cvss', 'fixed_in', 'fix_due', 'summary', 'inventory_at', 'kernel']]
   for (const r of rows) {
     const at = typeof r.scannedAt === 'string' ? r.scannedAt : r.scannedAt.toISOString()
-    out.push([r.minion, r.os ?? '', r.package, r.binaries.join(' '), r.version, r.id, r.cves.join(' '), r.severity, r.score === null ? '' : String(r.score), r.fixed ?? '', r.dueAt ? (typeof r.dueAt === 'string' ? r.dueAt : r.dueAt.toISOString()).slice(0, 10) : '', r.summary, at])
+    out.push([r.minion, r.os ?? '', r.package, r.binaries.join(' '), r.version, r.id, r.cves.join(' '), r.severity, r.score === null ? '' : String(r.score), r.fixed ?? '', r.dueAt ? (typeof r.dueAt === 'string' ? r.dueAt : r.dueAt.toISOString()).slice(0, 10) : '', r.summary, at, r.kernel ? KERNEL_LABEL[r.kernel].csv : ''])
   }
   return toCsv(out)
 }

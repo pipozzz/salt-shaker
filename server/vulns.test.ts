@@ -124,23 +124,80 @@ describe('vulnInfo', () => {
 
 const NOW = Date.UTC(2026, 10, 1, 11)
 
-/** A fake OSV.dev: which vulnerabilities affect which `name@version`, and the records. */
-function fakeOsv(affects: Record<string, string[]>, records: Record<string, object>) {
+/**
+ * A fake OSV.dev: which vulnerabilities affect which `name@version`, and the records. The packages in
+ * `pages` are answered a page at a time; the token for page 1 of `linux@7.0` is `linux@7.0#1`.
+ */
+function fakeOsv(affects: Record<string, string[]>, records: Record<string, object>, pages: Record<string, string[][]> = {}) {
   const calls = { batch: 0, packages: 0, vulns: [] as string[] }
+  /** each request's path, and for a batch what it asked: `name@version`, or the page token */
+  const requests: { path: string; asked?: string[] }[] = []
   const fetchFn = async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/v1/querybatch')) {
+    const path = new URL(url).pathname
+    if (path === '/v1/querybatch') {
       calls.batch++
-      const { queries } = JSON.parse(String(init!.body)) as { queries: { package: { name: string }; version: string }[] }
+      const { queries } = JSON.parse(String(init!.body)) as { queries: { package: { name: string }; version: string; page_token?: string }[] }
       calls.packages += queries.length
-      const results = queries.map((q) => ({ vulns: (affects[`${q.package.name}@${q.version}`] ?? []).map((id) => ({ id, modified: '2026-01-01T00:00:00Z' })) }))
-      return Response.json({ results: results.map((r) => (r.vulns.length ? r : {})) })
+      const asked = queries.map((q) => ({ key: `${q.package.name}@${q.version}`, token: q.page_token }))
+      requests.push({ path, asked: asked.map((a) => a.token ?? a.key) })
+      // a token only goes with the query it was given for
+      if (asked.some((a) => a.token && !a.token.startsWith(`${a.key}#`))) return new Response('Invalid page token', { status: 400 })
+      const results = asked.map(({ key, token }) => {
+        const all = pages[key] ?? [affects[key] ?? []]
+        const page = Number(token?.split('#')[1] ?? 0)
+        const vulns = all[page].map((id) => ({ id, modified: '2026-01-01T00:00:00Z' }))
+        return { ...(vulns.length ? { vulns } : {}), ...(page + 1 < all.length ? { next_page_token: `${key}#${page + 1}` } : {}) }
+      })
+      return Response.json({ results })
     }
+    requests.push({ path })
     const id = decodeURIComponent(url.split('/v1/vulns/')[1])
     calls.vulns.push(id)
     return records[id] ? Response.json(records[id]) : new Response('not found', { status: 404 })
   }
-  return { client: new OsvClient('https://osv.test', fetchFn), calls, fetchFn }
+  return { client: new OsvClient('https://osv.test', fetchFn), calls, requests, fetchFn }
 }
+
+describe('OsvClient', () => {
+  const ask = (...keys: string[]) => keys.map((k) => ({ ecosystem: 'Ubuntu:26.04:LTS', name: k.split('@')[0], version: k.split('@')[1] }))
+  const ids = (answers: { id: string }[][]) => answers.map((refs) => refs.map((r) => r.id))
+
+  it('reads every page of a package from the batch endpoint, never from /v1/query', async () => {
+    const osv = fakeOsv({}, {}, { 'linux@7.0': [['U-1', 'U-2'], ['U-3', 'U-4'], ['U-5']] })
+    expect(await osv.client.query(ask('linux@7.0'))).toEqual([['U-1', 'U-2', 'U-3', 'U-4', 'U-5'].map((id) => ({ id, modified: '2026-01-01T00:00:00Z' }))])
+    expect(osv.requests).toEqual([
+      { path: '/v1/querybatch', asked: ['linux@7.0'] },
+      { path: '/v1/querybatch', asked: ['linux@7.0#1'] },
+      { path: '/v1/querybatch', asked: ['linux@7.0#2'] },
+    ])
+  })
+
+  it('asks again only for the packages with more pages, and answers in the order asked', async () => {
+    const osv = fakeOsv({ 'zlib@1.3': ['Z-1'] }, {}, { 'linux@7.0': [['U-1'], ['U-2']], 'linux@6.8': [['V-1'], ['V-2'], ['V-3']] })
+    expect(ids(await osv.client.query(ask('linux@7.0', 'zlib@1.3', 'linux@6.8', 'bash@5.2')))).toEqual([['U-1', 'U-2'], ['Z-1'], ['V-1', 'V-2', 'V-3'], []])
+    expect(osv.requests.map((r) => r.asked)).toEqual([['linux@7.0', 'zlib@1.3', 'linux@6.8', 'bash@5.2'], ['linux@7.0#1', 'linux@6.8#1'], ['linux@6.8#2']])
+  })
+
+  it('goes on after a page that has a token but no vulnerabilities', async () => {
+    const osv = fakeOsv({}, {}, { 'linux@7.0': [[], ['U-1'], [], ['U-2']] })
+    expect(ids(await osv.client.query(ask('linux@7.0')))).toEqual([['U-1', 'U-2']])
+    expect(osv.requests.every((r) => r.path === '/v1/querybatch')).toBe(true)
+  })
+
+  it('keeps the order when there are more packages than fit one request', async () => {
+    const osv = fakeOsv({ 'p999@1': ['P-999'] }, {}, { 'p0@1': [['P-0a'], ['P-0b']], 'p1000@1': [['P-1000a'], ['P-1000b']] })
+    const answers = ids(await osv.client.query(ask(...Array.from({ length: 1001 }, (_, i) => `p${i}@1`))))
+    expect(answers).toHaveLength(1001)
+    expect([answers[0], answers[1], answers[999], answers[1000]]).toEqual([['P-0a', 'P-0b'], [], ['P-999'], ['P-1000a', 'P-1000b']])
+    expect(osv.requests.map((r) => r.asked!.length)).toEqual([1000, 1, 1, 1])
+  })
+
+  it('fails when an answer is missing, on the first page or a later one, rather than taking it for no vulnerabilities', async () => {
+    const answering = (...bodies: object[]) => new OsvClient('https://osv.test', async () => Response.json(bodies.shift()))
+    await expect(answering({ results: [{}] }).query(ask('linux@7.0', 'bash@5.2'))).rejects.toThrow('OSV.dev answered for 1 of 2 packages')
+    await expect(answering({ results: [{ vulns: [{ id: 'U-1', modified: '' }], next_page_token: 't' }] }, { results: [] }).query(ask('linux@7.0'))).rejects.toThrow('OSV.dev answered for 0 of 1 packages')
+  })
+})
 
 describe.each(testDialects)('VulnService (%s)', (dialect) => {
   let close: (() => Promise<unknown>) | null = null

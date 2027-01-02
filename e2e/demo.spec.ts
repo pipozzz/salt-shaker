@@ -317,6 +317,36 @@ test('vulnerabilities with a fix are counted, filtered and exported apart from t
   await expect(minions).toHaveCount(6)
 })
 
+test('the number of CVEs and findings is above the list, for the whole report and for one minion', async ({ page }) => {
+  const definition = 'A finding is one vulnerability in one package version on one minion, a row in the CSV export.'
+  await openDemo(page, '/vulnerabilities')
+  const whole = page.getByTestId('finding-totals').first()
+  await expect(whole).toHaveText(`In the whole report, whatever the filters: 9 CVEs in 22 package findings, accepted ones left out. ${definition}`)
+
+  // as many as the export has rows, and the filters leave it alone
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export CSV' }).click()
+  expect((await readFile(await (await download).path(), 'utf8')).trim().split('\r\n').slice(1)).toHaveLength(22)
+  await page.getByLabel('Fix availability').selectOption('No fix yet')
+  await expect(page.getByRole('button', { name: /^Show minions with DEMO-/ })).toHaveCount(3)
+  await expect(whole).toContainText('9 CVEs in 22 package findings')
+
+  // without an accepted vulnerability, which was cache-01's only other one
+  await page.getByRole('button', { name: 'Show minions with DEMO-2025-0912' }).click()
+  await page.getByRole('button', { name: 'Accept risk…' }).click()
+  await page.getByPlaceholder(/The service isn't exposed/).fill('not used')
+  await page.getByRole('button', { name: 'Accept risk', exact: true }).click()
+  await expect(whole).toContainText('8 CVEs in 17 package findings')
+  await page.getByLabel('Fix availability').selectOption('Any fix status')
+  await page.getByRole('button', { name: 'By minion' }).click()
+  await page.getByRole('button', { name: 'Show vulnerabilities on cache-01' }).click()
+  await expect(page.getByTestId('finding-totals').last()).toHaveText('On this minion: 1 CVE in 1 package finding, accepted ones left out.')
+
+  // the tab on a minion's own page
+  await openDemo(page, '/minions/mon-01?tab=vulns')
+  await expect(page.getByTestId('finding-totals')).toContainText('On this minion: 3 CVEs in 3 package findings')
+})
+
 test('fix deadlines show what is overdue and what is due soon, on Vulnerabilities and the Overview', async ({ page }) => {
   await openDemo(page, '/')
   // the openssl fix is overdue on the web servers, the sudo one on mon-01

@@ -972,7 +972,13 @@ export interface VulnStatus {
   deadlines: Partial<Record<Severity, number>>
 }
 
-export interface VulnMinion {
+/** Distinct CVEs, and findings: one vulnerability in one package version on one minion, a row of the CSV export. */
+export interface FindingTotals {
+  cves: number
+  findings: number
+}
+
+export interface VulnMinion extends FindingTotals {
   minion: string
   jid: string
   scannedAt: string
@@ -1068,7 +1074,7 @@ export type VulnDay = Record<Severity, number> & { day: string; fixable: number;
 
 export const vulns = {
   // no waiting: the server sends the report it has; while it builds the next one the page asks again
-  report: () => request<VulnStatus & { minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
+  report: () => request<VulnStatus & { totals: FindingTotals; minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
   /** per-minion counts only, without waiting for a report that's being built */
   minions: () => request<VulnStatus & { minions: VulnMinion[] }>('/api/vulns?only=minions&wait=0'),
   minion: (id: string) => request<VulnStatus & { minion: VulnMinion; findings: VulnFinding[] }>(`/api/vulns/minions/${encodeURIComponent(id)}`),

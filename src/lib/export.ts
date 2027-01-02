@@ -106,7 +106,7 @@ export interface FindingRow {
   dueAt?: string | Date | null
 }
 
-/** Every vulnerability found, one row per minion and package, for spreadsheets and ticketing. */
+/** Every finding, one row each, for spreadsheets and ticketing. */
 export function findingsCsv(rows: FindingRow[]) {
   const out: unknown[][] = [['minion', 'os', 'package', 'installed_packages', 'installed_version', 'vulnerability', 'cves', 'severity', 'cvss', 'fixed_in', 'fix_due', 'summary', 'inventory_at']]
   for (const r of rows) {

@@ -4,7 +4,7 @@ import { CalendarClock, ChevronRight, Download, ExternalLink, Play, RefreshCw, S
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { demoVulns } from '../api/demo-vulns'
-import { vulns as serverVulns, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnSummary } from '../api/server'
+import { vulns as serverVulns, type FindingTotals, type Severity, type SeverityCounts, type Vuln, type VulnAccepted, type VulnFinding, type VulnMinion, type VulnSummary } from '../api/server'
 import type { TargetType } from '../api/types'
 import { TargetField } from '../components/TargetField'
 import { VulnTrend } from '../components/VulnTrend'
@@ -89,6 +89,20 @@ export function CountsBadges({ counts }: { counts: SeverityCounts }) {
       ))}
       {shown.length > 2 && <Badge>+{shown.slice(2).reduce((n, l) => n + counts[l], 0)}</Badge>}
     </span>
+  )
+}
+
+/** "2,964 CVEs in 5,668 package findings", whatever the filters; for the whole report also what a finding is. Nothing when there are none. */
+function TotalsLine({ of: { cves, findings }, minion, className }: { of: FindingTotals; minion?: boolean; className?: string }) {
+  if (!findings) return null
+  return (
+    <p className={clsx('text-xs text-zinc-500 dark:text-zinc-400', className)} data-testid="finding-totals">
+      {minion ? 'On this minion' : 'In the whole report, whatever the filters'}:{' '}
+      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+        {cves.toLocaleString()} {cves === 1 ? 'CVE' : 'CVEs'} in {findings.toLocaleString()} package {findings === 1 ? 'finding' : 'findings'}
+      </span>
+      , accepted ones left out.{!minion && ' A finding is one vulnerability in one package version on one minion, a row in the CSV export.'}
+    </p>
   )
 }
 
@@ -305,7 +319,7 @@ export function VulnerabilitiesPage() {
                   Export CSV
                 </Button>
               ) : (
-                <ButtonLink href={serverVulns.exportUrl(exportFilter)} download icon={<Download className="size-4" />} title={filtered ? 'Exports the findings the filters match' : 'Every finding, one row per minion and package'}>
+                <ButtonLink href={serverVulns.exportUrl(exportFilter)} download icon={<Download className="size-4" />} title={filtered ? 'Exports the findings the filters match' : 'Every finding, one row each'}>
                   Export CSV
                 </ButtonLink>
               )
@@ -409,6 +423,8 @@ export function VulnerabilitiesPage() {
             )}
             <Stat label="Minions affected" value={`${affected}/${scanned.length}`} icon={<Server />} tone="zinc" hint={data.minions.length > scanned.length ? `${data.minions.length - scanned.length} not covered` : undefined} />
           </div>
+          {/* a server that is still on the version before sends no totals */}
+          {data.totals && <TotalsLine of={data.totals} className="-mt-3 mb-6" />}
 
           {(trend.data?.days.length ?? 0) >= 2 && (
             <Card className="mb-6">
@@ -622,7 +638,7 @@ function Affected({ id, canUpgrade, canAccept, onChanged }: { id: string; canUpg
         </thead>
         <tbody>
           {data.minions.map((m) => (
-            <tr key={`${m.minion}|${m.package}`}>
+            <tr key={`${m.minion}|${m.package}|${m.version}`}>
               <td className="py-1 pr-3">
                 <Link to={`/minions/${encodeURIComponent(m.minion)}`} className="font-mono font-medium hover:text-accent-600">
                   {m.minion}
@@ -969,6 +985,7 @@ export function MinionVulnerabilities({ id }: { id: string }) {
           All minions →
         </Link>
       </div>
+      <TotalsLine of={m} minion />
       {!m.error && <FindingsTable findings={data.findings} />}
     </div>
   )
@@ -979,7 +996,12 @@ function Findings({ minion }: { minion: string }) {
   const { data, error } = useAsync(() => vulns.minion(minion), [vulns, minion])
   if (error) return <ErrorBox error={error} />
   if (!data) return <Spinner />
-  return <FindingsTable findings={data.findings} />
+  return (
+    <div className="space-y-2">
+      <TotalsLine of={data.minion} minion />
+      <FindingsTable findings={data.findings} />
+    </div>
+  )
 }
 
 function FindingsTable({ findings }: { findings: VulnFinding[] }) {
@@ -998,7 +1020,7 @@ function FindingsTable({ findings }: { findings: VulnFinding[] }) {
       </thead>
       <tbody>
         {findings.map((f) => (
-          <tr key={`${f.id}|${f.package}`} className="align-top">
+          <tr key={`${f.id}|${f.package}|${f.version}`} className="align-top">
             <td className="py-1 pr-3">
               <SeverityBadge severity={f.severity} score={f.score} />
             </td>

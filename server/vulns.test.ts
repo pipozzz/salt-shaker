@@ -5,7 +5,7 @@ import { vulnRoutes } from './routes/vulns'
 import { deadlineMessages, vulnMessage } from './summaries'
 import { openTestDatabase, testDialects } from './testdb'
 import type { Env } from './types'
-import { cvss3Score, ecosystemFor, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary } from './vulns'
+import { cvss3Score, ecosystemFor, findingTotals, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary } from './vulns'
 
 const inventory = (os: string, ...pkgs: string[]) => [`os\t${os}`, ...pkgs.map((p) => `pkg\t${p}`), ''].join('\n')
 
@@ -120,6 +120,19 @@ describe('vulnInfo', () => {
     expect(vulnInfo({ id: 'DEBIAN-CVE-4', severity: [disputed], affected: [{ ecosystem_specific: { urgency: 'not yet assigned' } }] }).severity).toBe('critical')
     expect(vulnInfo({ id: 'X-1' }).severity).toBe('unknown')
   })
+
+  it('takes the CVE from the id when the record names none', () => {
+    const cves = (r: Partial<Parameters<typeof vulnInfo>[0]>) => vulnInfo({ id: 'UBUNTU-CVE-2024-2511', ...r }).cves
+    expect(cves({})).toEqual(['CVE-2024-2511'])
+    expect(cves({ id: 'DEBIAN-CVE-2024-1' })).toEqual(['CVE-2024-1'])
+    expect(cves({ id: 'CVE-2024-2511' })).toEqual(['CVE-2024-2511'])
+    // only then: what the record says comes first
+    expect(cves({ upstream: ['CVE-2024-9999'] })).toEqual(['CVE-2024-9999'])
+    expect(cves({ aliases: ['CVE-2024-9998', 'GHSA-aaaa-bbbb-cccc'] })).toEqual(['CVE-2024-9998'])
+    // an advisory's own number isn't a CVE
+    expect(cves({ id: 'ALSA-2024:6783' })).toEqual([])
+    expect(cves({ id: 'DEBIAN-CVE-X' })).toEqual([])
+  })
 })
 
 describe('severityCounts', () => {
@@ -128,6 +141,22 @@ describe('severityCounts', () => {
     const inPackage = (name: string, fixed: string | null) => ({ vuln, package: name, version: '1', binaries: [name], fixed })
     expect(severityCounts([inPackage('binutils', null), inPackage('gdb', '2')])).toMatchObject({ high: 1, fixable: 1 })
     expect(severityCounts([inPackage('gdb', '2'), inPackage('binutils', null)])).toMatchObject({ high: 1, fixable: 1 })
+  })
+})
+
+describe('findingTotals', () => {
+  const finding = (id: string, cves: string[], version = '1') => ({ vuln: { id, summary: '', cves, severity: 'high' as const, score: null, fixed: {} }, package: 'openssl', version, binaries: [], fixed: null })
+
+  it('counts each CVE once and every finding', () => {
+    // two versions on one minion, one of them on another too
+    const minions = [{ findings: [finding('U-1', ['CVE-1']), finding('U-1', ['CVE-1'], '2')] }, { findings: [finding('U-1', ['CVE-1'])] }]
+    expect(findingTotals(minions)).toEqual({ cves: 1, findings: 3 })
+    expect(findingTotals([])).toEqual({ cves: 0, findings: 0 })
+  })
+
+  it('counts every CVE of an advisory, and one that names none by its own id', () => {
+    expect(findingTotals([{ findings: [finding('ALSA-1', ['CVE-1', 'CVE-2']), finding('ALSA-2', ['CVE-2', 'CVE-3'])] }])).toEqual({ cves: 3, findings: 2 })
+    expect(findingTotals([{ findings: [finding('ALSA-3', []), finding('ALSA-3', [], '2'), finding('ALSA-4', [])] }])).toEqual({ cves: 2, findings: 3 })
   })
 })
 
@@ -339,6 +368,20 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     expect(osv.calls.vulns).toHaveLength(2)
   })
 
+  it('reads the CVE of a record cached without one from its id, without fetching it again', async () => {
+    const { db, schema, scan } = await setup()
+    await scan('1', 0, { web: { ret: inventory('debian\t12\t12', 'openssl\t3.0.11-1~deb12u2\tlibssl3', 'bash\t5.2.15-2\tbash') } })
+    const cached = { id: 'DEBIAN-CVE-2024-1', summary: 'Bad thing', cves: [], severity: 'critical', score: 9.8, fixed: {}, v: 1 }
+    await db.insert(schema.osvVuln).values({ id: cached.id, modified: '2026-01-01T00:00:00Z', data: JSON.stringify(cached), fetchedAt: new Date(NOW) })
+    const osv = fakeOsv(affects, records)
+    const { report } = await new VulnService(db, schema, osv.client, { now: () => NOW }).get()
+    expect(report!.minions[0].findings.map((f) => [f.vuln.id, f.vuln.cves])).toEqual([
+      ['DEBIAN-CVE-2024-1', ['CVE-2024-1']],
+      ['DEBIAN-CVE-2024-2', ['CVE-2024-2']],
+    ])
+    expect(osv.calls.vulns).toEqual(['DEBIAN-CVE-2024-2'])
+  })
+
   it('starts the clock when a fix is out, stops it when the minion is upgraded, and announces deadlines once', async () => {
     const { db, schema, scan } = await setup()
     const vulnerable = inventory('debian\t12\t12', 'openssl\t3.0.11-1~deb12u2\tlibssl3', 'bash\t5.2.15-2\tbash')
@@ -534,8 +577,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     close = null
   })
 
-  /** The API after one scan that returned these inventories by minion, asked as a viewer. */
-  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>) {
+  /** The API after one scan that returned these inventories by minion, asked as a viewer who sees `visibleTo()`. */
+  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>, visibleTo?: () => Promise<Set<string> | null>) {
     const opened = await openTestDatabase(dialect)
     close = opened.close
     const { db, schema } = opened
@@ -547,7 +590,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
       c.set('user', { id: 'ann', name: 'ann', username: 'ann', role: 'viewer' })
       await next()
     })
-    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW }) }))
+    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW }), visibleTo }))
     return (path: string) => app.request(`/api${path}`)
   }
 
@@ -581,6 +624,47 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     // with the other filters, and anything but 0 and 1 is no filter
     expect(await rows('?fix=0&severity=high&q=openssl')).toHaveLength(1)
     expect(await rows('?fix=no')).toHaveLength(110)
+  })
+
+  it('counts the distinct CVEs and the findings, in the whole report and on each minion', async () => {
+    const host = patchedUbuntu()
+    const alma = inventory('almalinux\t9.6\t9.6 (Sage Margay)', 'openssl\t3.2.2-6.el9\topenssl', 'glibc\t2.34-168.el9\tglibc')
+    const records = {
+      ...host.records,
+      // one advisory for two CVEs, the first also in the Ubuntu kernels, and one that names none
+      'ALSA-2026:1001': { id: 'ALSA-2026:1001', summary: 'Important: openssl security update', upstream: ['CVE-2026-40001', 'CVE-2026-70001'] },
+      'ALSA-2026:1002': { id: 'ALSA-2026:1002', summary: 'Moderate: glibc bug fix update' },
+    }
+    let visible: Set<string> | null = null
+    const osv = fakeOsv({ ...host.affects, 'openssl@3.2.2-6.el9': ['ALSA-2026:1001'], 'glibc@2.34-168.el9': ['ALSA-2026:1002'] }, records)
+    const get = await scanned({ 'web-01': host.inventory, 'web-02': host.inventory, 'alma-01': alma }, osv, async () => visible)
+    type Counted = { minion: string; cves: number; findings: number }
+    const report = async (query = '') => (await (await get(`/vulns${query}`)).json()) as { totals: object; minions: Counted[] }
+    const rows = (list: Counted[]) => list.map((m) => [m.minion, m.cves, m.findings])
+    const exported = async () => (await (await get('/vulns/export')).text()).trim().split('\r\n').length - 1
+
+    // two kernel versions: 60 CVEs, 48 of them in both, and the one in openssl
+    const perMinion = [
+      ['alma-01', 3, 2],
+      ['web-01', 61, 109],
+      ['web-02', 61, 109],
+    ]
+    const all = await report()
+    expect(all.totals).toEqual({ cves: 61 + 2, findings: 109 + 109 + 2 })
+    expect(rows(all.minions)).toEqual(perMinion)
+    // a finding is a row of the export
+    expect(await exported()).toBe(220)
+    expect(rows((await report('?only=minions')).minions)).toEqual(perMinion)
+    const one = (await (await get('/vulns/minions/web-01')).json()) as { minion: Counted; findings: unknown[] }
+    expect(rows([one.minion])).toEqual([['web-01', 61, 109]])
+    expect(one.findings).toHaveLength(109)
+
+    // someone who sees only some minions gets the numbers of those
+    visible = new Set(['alma-01'])
+    const scoped = await report()
+    expect(scoped.totals).toEqual({ cves: 3, findings: 2 })
+    expect(rows(scoped.minions)).toEqual([['alma-01', 3, 2]])
+    expect(await exported()).toBe(2)
   })
 
   it('reports per minion and per vulnerability, to signed-in users with a role', async () => {
@@ -618,13 +702,14 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const all = await get('/vulns')
     expect(all.status).toBe(200)
     expect(all.body.vulns).toEqual([
-      { id: 'DEBIAN-CVE-2024-1', cves: [], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], minions: 1, fixable: 1, dueAt: null, overdue: 0 },
-      { id: 'DEBIAN-CVE-2024-2', cves: [], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], minions: 2, fixable: 0, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-1', cves: ['CVE-2024-1'], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], minions: 1, fixable: 1, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-2', cves: ['CVE-2024-2'], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], minions: 2, fixable: 0, dueAt: null, overdue: 0 },
     ])
     expect((all.body.minions as { minion: string; counts: object }[]).map((m) => [m.minion, m.counts])).toEqual([
       ['db', { critical: 0, high: 0, medium: 0, low: 1, unknown: 0, fixable: 0 }],
       ['web', { critical: 1, high: 0, medium: 0, low: 1, unknown: 0, fixable: 1 }],
     ])
+    expect(all.body.totals).toEqual({ cves: 2, findings: 3 })
     expect((await get('/vulns?only=minions&wait=0')).body.vulns).toEqual([])
 
     // each day's totals are kept for the trend
@@ -669,7 +754,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     expect(csv.headers.get('content-disposition')).toMatch(/^attachment; filename="vulnerabilities-\d{4}-\d{2}-\d{2}\.csv"$/)
     expect((await csv.text()).split('\r\n')).toEqual([
       'minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,fix_due,summary,inventory_at',
-      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,,critical,9.8,3.0.15-1~deb12u1,,Bad thing,${at.toISOString()}`,
+      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,CVE-2024-1,critical,9.8,3.0.15-1~deb12u1,,Bad thing,${at.toISOString()}`,
       '',
     ])
     const everything = await (await app.request('/api/vulns/export', { headers: { 'x-user': 'ann:viewer' } })).text()
@@ -689,7 +774,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const after = await get('/vulns')
     expect((after.body.vulns as { id: string }[]).map((v) => v.id)).toEqual(['DEBIAN-CVE-2024-2'])
     expect(after.body.accepted).toMatchObject([{ id: 'DEBIAN-CVE-2024-1', vuln: { severity: 'critical' }, packages: ['openssl'], minions: 1, note: 'behind a firewall', acceptedBy: 'ops' }])
-    expect((after.body.minions as { minion: string; counts: { critical: number } }[]).find((m) => m.minion === 'web')!.counts.critical).toBe(0)
+    expect((after.body.minions as { minion: string; counts: { critical: number } }[]).find((m) => m.minion === 'web')!).toMatchObject({ counts: { critical: 0 }, cves: 1, findings: 1 })
+    expect(after.body.totals).toEqual({ cves: 1, findings: 2 })
     expect((await get('/vulns/fixes')).body.minions).toEqual({})
     // an accepted vulnerability leaves today's totals too
     expect((await get('/vulns/trend')).body.days).toMatchObject([{ day: today, critical: 0, low: 1, fixable: 0 }])

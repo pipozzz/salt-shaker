@@ -122,12 +122,18 @@ interface OsvRecord {
 
 const DISTRO_RATING: Record<string, Severity> = { critical: 'critical', important: 'high', high: 'high', moderate: 'medium', medium: 'medium', low: 'low', negligible: 'low', unimportant: 'low' }
 
-/** Bumped when vulnInfo() changes, so cached records are read from OSV.dev again. */
+/** Bumped when vulnInfo() needs something the cached records lack, so they're read from OSV.dev again. */
 const INFO_VERSION = 1
+
+/** The CVE ids a record names or, when it names none, the one in its own id, as in UBUNTU-CVE-2024-2511. */
+function cvesOf(named: string[], id: string): string[] {
+  const inId = id.match(/-(CVE-\d+-\d+)$/)?.[1]
+  return named.length || !inId ? named : [inId]
+}
 
 /** The parts of an OSV record we keep, with one severity for it. */
 export function vulnInfo(r: OsvRecord): VulnInfo {
-  const cves = [...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))]
+  const cves = cvesOf([...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))], r.id)
   const vector = r.severity?.find((s) => s.type === 'CVSS_V3')?.score
   const score = vector ? cvss3Score(vector) : null
   // the distribution's own rating first: it accounts for how the package is built and used there
@@ -929,7 +935,8 @@ export class VulnService {
       const have = new Set<string>()
       for (const r of rows) {
         const data = JSON.parse(r.data) as VulnInfo & { v?: number }
-        infos.set(r.id, data)
+        // cached before CVEs were read from ids
+        infos.set(r.id, { ...data, cves: cvesOf(data.cves, r.id) })
         if (r.modified === refs.get(r.id) && data.v === INFO_VERSION) have.add(r.id)
       }
       for (const id of c) if (!have.has(id)) missing.push(id)
@@ -1028,6 +1035,21 @@ export function severityCounts(findings: Finding[]) {
     counts[f.vuln.severity]++
   }
   return { ...counts, fixable: fixable.size }
+}
+
+/**
+ * The distinct CVEs on these minions, and the findings. A finding is one vulnerability in one package
+ * version on one minion, a row of the CSV export, so two installed kernels or two minions repeat a CVE.
+ * An advisory can cover several CVEs; a record that names none counts as one, by its own id.
+ */
+export function findingTotals(minions: Pick<MinionVulns, 'findings'>[]) {
+  const cves = new Set<string>()
+  let findings = 0
+  for (const m of minions) {
+    findings += m.findings.length
+    for (const { vuln } of m.findings) for (const id of vuln.cves.length ? vuln.cves : [vuln.id]) cves.add(id)
+  }
+  return { cves: cves.size, findings }
 }
 
 /** What a scheduled scan found on the minions that answered it: its notification and summary. */

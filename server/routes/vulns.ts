@@ -2,15 +2,15 @@ import { Hono } from 'hono'
 import { findingsCsv, type FindingRow } from '../../src/lib/export'
 import type { AuditRow, Env, SessionUser } from '../types'
 import { sees, type Visible } from '../visible'
-import { DEADLINE_WARNING_MS, SEVERITIES, severityCounts, type Acceptance, type Finding, type MinionVulns, type VulnInfo, type VulnReport, type VulnService } from '../vulns'
+import { DEADLINE_WARNING_MS, findingTotals, SEVERITIES, severityCounts, type Acceptance, type Finding, type MinionVulns, type VulnInfo, type VulnReport, type VulnService } from '../vulns'
 
 const RANK = Object.fromEntries(SEVERITIES.map((s, i) => [s, i])) as Record<string, number>
 
 const vulnFields = ({ id, cves, severity, score, summary }: VulnInfo) => ({ id, cves, severity, score, summary })
-/** The minion's counts, and how many of its vulnerabilities are past their fix deadline, or due within 3 days. */
+/** The minion's counts, its CVEs and findings, and how many of its vulnerabilities are past their fix deadline, or due within 3 days. */
 function minionFields({ findings, ...m }: MinionVulns, due: Map<string, Date>, now: number) {
   const ids = (want: string) => new Set(findings.filter((f) => dueMatches(want, due.get(`${f.vuln.id}|${m.minion}`), now)).map((f) => f.vuln.id)).size
-  return { ...m, counts: severityCounts(findings), overdue: ids('overdue'), dueSoon: ids('soon') }
+  return { ...m, counts: severityCounts(findings), ...findingTotals([{ findings }]), overdue: ids('overdue'), dueSoon: ids('soon') }
 }
 const acceptanceFields = (a: Acceptance) => ({ note: a.note, acceptedBy: a.acceptedBy, acceptedAt: a.acceptedAt, expiresAt: a.expiresAt })
 const findingFields = (f: Finding, dueAt: Date | null = null) => ({ ...vulnFields(f.vuln), package: f.package, version: f.version, binaries: f.binaries, fixed: f.fixed, dueAt })
@@ -98,7 +98,7 @@ export function vulnRoutes({ vulns, audit = async () => {}, visibleTo = async ()
         return { id: a.vulnId, vuln: e ? vulnFields(e.vuln) : null, packages: e ? [...e.packages].sort() : [], minions: e?.minions.size ?? 0, ...acceptanceFields(a) }
       })
       .sort((a, b) => +b.acceptedAt - +a.acceptedAt)
-    return c.json({ ...status(got), minions: minionRows(), vulns: list, accepted })
+    return c.json({ ...status(got), totals: findingTotals(minions), minions: minionRows(), vulns: list, accepted })
   })
 
   const writer = (c: { get: (k: 'user') => Env['Variables']['user'] }) => {

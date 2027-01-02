@@ -60,7 +60,7 @@ describe('overview', () => {
     const o = overview({
       ...base,
       compliance: { 'web-01': { status: 'ok', jid: '1', checkedAt: ago(8 * 24) } },
-      vulns: { minions: [{ minion: 'web-01', jid: '2', scannedAt: ago(9 * 24), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts(), overdue: 0, dueSoon: 0 }], vulns: [], accepted: [] },
+      vulns: { minions: [{ minion: 'web-01', jid: '2', scannedAt: ago(9 * 24), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts(), cves: 0, findings: 0, overdue: 0, dueSoon: 0 }], vulns: [], accepted: [] },
     })
     expect(o.attention.map((a) => a.id)).toEqual(['compliance-stale', 'vulns-stale'])
     expect(overview({ ...base, compliance: {} }).attention.map((a) => a.title)).toEqual(['No compliance check yet'])
@@ -71,9 +71,9 @@ describe('overview', () => {
       ...base,
       vulns: {
         minions: [
-          { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts({ critical: 1, low: 2, fixable: 1 }), overdue: 0, dueSoon: 0 },
-          { minion: 'db-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts(), overdue: 0, dueSoon: 0 },
-          { minion: 'web-02', jid: '2', scannedAt: ago(3), os: null, ecosystem: null, packages: 0, error: 'not covered', counts: counts(), overdue: 0, dueSoon: 0 },
+          { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts({ critical: 1, low: 2, fixable: 1 }), cves: 3, findings: 3, overdue: 0, dueSoon: 0 },
+          { minion: 'db-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts(), cves: 0, findings: 0, overdue: 0, dueSoon: 0 },
+          { minion: 'web-02', jid: '2', scannedAt: ago(3), os: null, ecosystem: null, packages: 0, error: 'not covered', counts: counts(), cves: 0, findings: 0, overdue: 0, dueSoon: 0 },
         ],
         vulns: [vuln('CVE-1', 'critical', 2), vuln('CVE-2', 'high', 1, ['nginx']), vuln('CVE-3', 'low', 0)],
         accepted: [
@@ -92,7 +92,7 @@ describe('overview', () => {
   })
 
   it('counts the critical and high vulnerabilities with a fix, and those without one apart', () => {
-    const minion = { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', packages: 700, error: null, counts: counts({ critical: 2, high: 4, medium: 1, low: 1, fixable: 4 }), overdue: 0, dueSoon: 0 }
+    const minion = { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', packages: 700, error: null, counts: counts({ critical: 2, high: 4, medium: 1, low: 1, fixable: 4 }), cves: 8, findings: 8, overdue: 0, dueSoon: 0 }
     const vulns = [
       vuln('CVE-1', 'critical', 0, ['linux']),
       vuln('CVE-2', 'critical', 1),
@@ -113,7 +113,7 @@ describe('overview', () => {
   })
 
   it('says which vulnerabilities are past their fix deadline, and which are due soon', () => {
-    const minion = { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts({ high: 2, medium: 1, fixable: 3 }), overdue: 1, dueSoon: 1 }
+    const minion = { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'debian 12', ecosystem: 'Debian:12', packages: 400, error: null, counts: counts({ high: 2, medium: 1, fixable: 3 }), cves: 3, findings: 3, overdue: 1, dueSoon: 1 }
     const vulns = [vuln('CVE-1', 'high', 2, ['sudo'], { dueAt: ago(48), overdue: 2 }), vuln('CVE-2', 'high', 1, ['nginx'], { dueAt: ago(-24) }), vuln('CVE-3', 'medium', 1, ['curl'], { dueAt: ago(-24 * 10) })]
     const o = overview({ ...base, vulns: { minions: [minion], vulns, accepted: [] } })
     expect(o.vulns?.overdue).toBe(1)

@@ -18,9 +18,10 @@ describe('minionOutcome', () => {
 })
 
 describe('vulns.exportUrl', () => {
-  it("passes on the page's filters, with fix=1 and fix=0 told apart from no filter", () => {
+  it("passes on the page's filters, with the fix status told apart from no filter", () => {
     expect(vulns.exportUrl({})).toBe('/api/vulns/export')
     expect(vulns.exportUrl({ fix: '1' })).toBe('/api/vulns/export?fix=1')
+    expect(vulns.exportUrl({ fix: 'inactive' })).toBe('/api/vulns/export?fix=inactive')
     expect(vulns.exportUrl({ severity: 'high', fix: '0', due: undefined, q: 'linux' })).toBe('/api/vulns/export?severity=high&fix=0&q=linux')
   })
 })

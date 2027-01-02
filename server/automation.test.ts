@@ -176,7 +176,7 @@ describe.each(testDialects)('scheduler storage (%s)', (dialect) => {
     await sch.tick()
     await vi.waitFor(async () => {
       const [done] = await db.select().from(schema.schedule).where(eq(schema.schedule.id, s.id))
-      expect(JSON.parse(done.lastSummary!)).toEqual({ scanned: 1, notCovered: 0, affected: 1, critical: 1, high: 0, fixable: 1, noreturn: 0 })
+      expect(JSON.parse(done.lastSummary!)).toEqual({ scanned: 1, notCovered: 0, affected: 1, critical: 1, high: 0, fixable: 1, inactive: 0, noreturn: 0 })
     })
     expect(emitted.sort()).toEqual(['schedule', 'vulns'])
   })

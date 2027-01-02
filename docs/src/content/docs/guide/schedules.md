@@ -54,7 +54,7 @@ Removing a window frees the schedules that waited for it; they run on their cron
 | --- | --- |
 | Drift | a scheduled compliance check found drifted minions or errors |
 | Patches | a scheduled patch scan found upgrades |
-| Vulnerabilities | a scheduled vulnerability scan found critical or high vulnerabilities that an upgrade fixes |
+| Vulnerabilities | a scheduled vulnerability scan found critical or high vulnerabilities that an upgrade fixes. Those only on a [kernel that isn't running](/salt-shaker/guide/vulnerabilities/#kernels) don't count; the message names their number apart |
 | Query changes | a scheduled osquery query returned rows that weren't there last time, or lost some |
 | Integrity check | a scheduled [integrity check](/salt-shaker/guide/integrity/) found something new or suspicious on a minion |
 | Falco alerts | [Falco](/salt-shaker/guide/integrity/#falco) posted an alert at `FALCO_NOTIFY_PRIORITY` or above; once per rule and minion every 15 minutes |

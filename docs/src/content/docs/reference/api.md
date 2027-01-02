@@ -46,7 +46,9 @@ curl -s "https://salt.example.com/api/vulns/export?severity=critical,high&fix=1"
 
 In the report, `totals` has the number of distinct CVEs (`cves`) and of findings (`findings`), and each entry of `minions` has the same two for that minion. A finding is one vulnerability in one package version on one minion, which is a row of the export without filters. A vulnerability that names no CVE counts as one.
 
-The export has a row per finding. `fix=1` keeps the rows with a fixed version and `fix=0` those without one on that minion; leave it out for both.
+The export has a row per finding. `fix=1` keeps the rows with a fixed version to install, `fix=0` those without one on that minion and `fix=inactive` those in a [kernel that isn't running](/salt-shaker/guide/vulnerabilities/#kernels), with a fix or without; leave it out for all of them. The last column, `kernel`, is `running`, `not running`, `not a kernel` or `running kernel unchecked`, and empty for other packages.
+
+In the JSON, `kernel` on a finding, a vulnerability or a minion's package is `running`, `not-running`, `not-a-kernel`, `unmatched` (another kernel than the running one, but nothing tells whether that one has the same vulnerability, so this one counts) or `null`. On a vulnerability it's `not-running` only when that's so for all its findings, and on a package `unmatched` when that's so for any of them. On a minion, `kernel` is the running kernel's release, `kernelInstalled` says whether an installed package provides it, and `kernelChecked` whether its own vulnerabilities are among the findings; `false` doesn't mean that it has none. All three are `null` in a scan from before it asked for the running kernel. On systems without kernel labels (Alpine, and those OSV.dev doesn't cover), `kernel` still has the release and the other two are `null`. `fixable` leaves out the kernels that aren't running, and `counts.inactive` is the number of vulnerabilities found only in those.
 
 ## Endpoints
 

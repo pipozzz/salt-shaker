@@ -1,5 +1,6 @@
 import type { Change, HistoryJob, RunbookRun, MinionCompliance, MinionUpdates, VulnAccepted, VulnMinion, VulnSummary } from '../api/server'
 import type { KeyList } from '../api/types'
+import { vulnFix } from './kernel'
 
 /*
  * The fleet overview: a few numbers per area and a list of what needs someone's attention,
@@ -44,8 +45,11 @@ export interface Overview {
   minions: { accepted: number; up: number | null; down: number | null; pending: number }
   compliance: { checked: number; ok: number; drift: number; error: number; checkedAt: string | null } | null
   patches: { scanned: number; needing: number; packages: number; checkedAt: string | null } | null
-  /** critical and high: those with a fix; unfixed: the critical and high ones without one */
-  vulns: { critical: number; high: number; unfixed: number; affected: number; scanned: number; overdue: number } | null
+  /**
+   * critical and high: those with a fix; unfixed: the critical and high ones without one; inactive:
+   * the critical and high ones only in kernels that aren't running
+   */
+  vulns: { critical: number; high: number; unfixed: number; inactive: number; affected: number; scanned: number; overdue: number } | null
   jobs: { failed: number } | null
   attention: AttentionItem[]
 }
@@ -87,11 +91,12 @@ export function overview(i: OverviewInput): Overview {
   if (i.vulns && i.vulns.minions.length) {
     const scanned = i.vulns.minions.filter((m) => !m.error)
     const bad = i.vulns.vulns.filter((v) => v.severity === 'critical' || v.severity === 'high')
-    const fixableBad = bad.filter((v) => v.fixable > 0)
+    const fixableBad = bad.filter((v) => vulnFix(v) === '1')
     vulns = {
       critical: fixableBad.filter((v) => v.severity === 'critical').length,
       high: fixableBad.filter((v) => v.severity === 'high').length,
-      unfixed: bad.length - fixableBad.length,
+      unfixed: bad.filter((v) => vulnFix(v) === '0').length,
+      inactive: bad.filter((v) => vulnFix(v) === 'inactive').length,
       affected: scanned.filter((m) => m.counts.critical + m.counts.high + m.counts.medium + m.counts.low + m.counts.unknown > 0).length,
       scanned: scanned.length,
       overdue: i.vulns.vulns.filter((v) => v.overdue > 0).length,

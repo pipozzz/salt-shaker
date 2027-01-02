@@ -131,8 +131,8 @@ export function OverviewPage() {
               label="Critical & high to fix"
               value={o.vulns ? o.vulns.critical + o.vulns.high : vulns.loading ? '…' : '—'}
               icon={<ShieldAlert />}
-              tone={!o.vulns ? 'zinc' : o.vulns.critical ? 'red' : o.vulns.high ? 'amber' : o.vulns.unfixed ? 'zinc' : 'green'}
-              hint={o.vulns ? `${o.vulns.unfixed} without a fix${o.vulns.overdue ? ` · ${o.vulns.overdue} overdue` : ''} · ${o.vulns.affected}/${o.vulns.scanned} minions` : vulns.loading ? null : 'no vulnerability scan yet'}
+              tone={!o.vulns ? 'zinc' : o.vulns.critical ? 'red' : o.vulns.high ? 'amber' : o.vulns.unfixed || o.vulns.inactive ? 'zinc' : 'green'}
+              hint={o.vulns ? `${o.vulns.unfixed} without a fix${o.vulns.inactive ? ` · ${o.vulns.inactive} on a kernel not running` : ''}${o.vulns.overdue ? ` · ${o.vulns.overdue} overdue` : ''} · ${o.vulns.affected}/${o.vulns.scanned} minions` : vulns.loading ? null : 'no vulnerability scan yet'}
             />
           </Tile>
         )}

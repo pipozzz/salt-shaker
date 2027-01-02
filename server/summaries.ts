@@ -135,11 +135,12 @@ export function minionsUpMessage(ids: string[]): Message {
   }
 }
 
-export function vulnMessage(name: string, target: string, v: { scanned: number; notCovered: number; affected: number; critical: number; high: number; fixable: number; noreturn: number }, error: string | null): Message {
+export function vulnMessage(name: string, target: string, v: { scanned: number; notCovered: number; affected: number; critical: number; high: number; fixable: number; inactive?: number; noreturn: number }, error: string | null): Message {
   const found = v.critical + v.high
   const counts = [v.critical && `${v.critical} critical`, v.high && `${v.high} high`].filter(Boolean).join(' and ')
+  const inactive = v.inactive ? `, ${v.inactive} ${found ? 'more ' : ''}only on a kernel not running` : ''
   return {
-    title: found ? `Vulnerabilities "${name}": ${counts} on ${minions(v.affected)}, ${v.fixable} with a fix` : `Vulnerabilities "${name}": nothing critical or high on ${minions(v.scanned)}`,
+    title: (found ? `Vulnerabilities "${name}": ${counts} on ${minions(v.affected)}, ${v.fixable} with a fix` : `Vulnerabilities "${name}": nothing critical or high on ${minions(v.scanned)}`) + inactive,
     lines: [
       `Target: ${target}`,
       ...(v.notCovered ? [`${minions(v.notCovered)} not covered (unsupported OS or the scan failed)`] : []),

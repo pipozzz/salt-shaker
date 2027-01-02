@@ -1,11 +1,17 @@
 import { Hono } from 'hono'
+import { eq } from 'drizzle-orm'
+import { execFileSync } from 'node:child_process'
+import { release } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { INVENTORY_KWARG, INVENTORY_SCRIPT } from '../src/lib/inventory'
+import type { KernelUse } from '../src/lib/kernel'
 import { vulnRoutes } from './routes/vulns'
 import { deadlineMessages, vulnMessage } from './summaries'
 import { openTestDatabase, testDialects } from './testdb'
 import type { Env } from './types'
-import { cvss3Score, ecosystemFor, findingTotals, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary } from './vulns'
+import { cvss3Score, ecosystemFor, findingTotals, OsvClient, parseFixDeadlines, parseInventory, severityCounts, VulnService, vulnInfo, vulnScanSummary, type FixDeadlines, type VulnReport } from './vulns'
+
+const NOW = Date.UTC(2026, 10, 1, 11)
 
 const inventory = (os: string, ...pkgs: string[]) => [`os\t${os}`, ...pkgs.map((p) => `pkg\t${p}`), ''].join('\n')
 
@@ -15,11 +21,26 @@ describe('parseInventory', () => {
     expect(inv).toEqual({
       os: { id: 'debian', versionId: '12', version: '12 (bookworm)' },
       ecosystem: 'Debian:12',
+      kernel: null,
       packages: [
         { name: 'openssl', version: '3.0.11-1~deb12u2', binaries: ['libssl3', 'openssl'] },
         { name: 'bash', version: '5.2.15-2+b2', binaries: ['bash'] },
       ],
     })
+  })
+
+  it('reads the running kernel, which scans from before do not have', () => {
+    const kernel = (...lines: string[]) => parseInventory(['os\tdebian\t12\t12 (bookworm)', ...lines, 'pkg\tbash\t5.2.15-2+b2\tbash', ''].join('\n'))!.kernel
+    expect(kernel('kernel\t6.1.0-61-amd64')).toBe('6.1.0-61-amd64')
+    expect(kernel('kernel\t6.1.0-61-amd64\r')).toBe('6.1.0-61-amd64')
+    expect(kernel()).toBeNull()
+    // a minion without uname
+    expect(kernel('kernel\t')).toBeNull()
+  })
+
+  it('understands what the script prints here', () => {
+    expect(() => execFileSync('sh', ['-n'], { input: INVENTORY_SCRIPT })).not.toThrow()
+    expect(parseInventory(execFileSync('sh', { input: INVENTORY_SCRIPT, encoding: 'utf8', maxBuffer: 64 << 20 }))?.kernel).toBe(release())
   })
 
   it('rejects anything that is not the script output', () => {
@@ -136,16 +157,58 @@ describe('vulnInfo', () => {
 })
 
 describe('severityCounts', () => {
+  const vuln = { id: 'CVE-1', summary: '', cves: [], severity: 'high' as const, score: null, fixed: {} }
+  const inPackage = (name: string, fixed: string | null, kernel: KernelUse | null = null) => ({ vuln, package: name, version: '1', binaries: [name], fixed, kernel })
+
   it('counts a vulnerability once, with a fix when any of the packages it is in has one', () => {
-    const vuln = { id: 'CVE-1', summary: '', cves: [], severity: 'high' as const, score: null, fixed: {} }
-    const inPackage = (name: string, fixed: string | null) => ({ vuln, package: name, version: '1', binaries: [name], fixed })
     expect(severityCounts([inPackage('binutils', null), inPackage('gdb', '2')])).toMatchObject({ high: 1, fixable: 1 })
     expect(severityCounts([inPackage('gdb', '2'), inPackage('binutils', null)])).toMatchObject({ high: 1, fixable: 1 })
+  })
+
+  it('counts the ones that are only in kernels that are not running apart', () => {
+    const counts = (...findings: ReturnType<typeof inPackage>[]) => {
+      const { high, fixable, inactive } = severityCounts(findings)
+      return { high, fixable, inactive }
+    }
+    expect(counts(inPackage('linux', '2', 'not-running'), inPackage('linux-hwe-7.3', null, 'not-running'))).toEqual({ high: 1, fixable: 0, inactive: 1 })
+    // in the running one too: with a fix, and without
+    expect(counts(inPackage('linux', '2', 'not-running'), inPackage('linux', '2', 'running'))).toEqual({ high: 1, fixable: 1, inactive: 0 })
+    expect(counts(inPackage('linux', '2', 'not-running'), inPackage('linux-hwe-7.3', null, 'running'))).toEqual({ high: 1, fixable: 0, inactive: 0 })
+    // headers and libc headers are upgraded like any package, and where nothing tells which kernel runs, all count
+    expect(counts(inPackage('linux', '2', 'not-a-kernel'))).toEqual({ high: 1, fixable: 1, inactive: 0 })
+    expect(counts(inPackage('linux', '2', 'unmatched'))).toEqual({ high: 1, fixable: 1, inactive: 0 })
+  })
+})
+
+describe('vulnScanSummary', () => {
+  const report = (...kernels: (KernelUse | null)[]) => ({
+    builtAt: new Date(NOW),
+    error: null,
+    unchecked: 0,
+    minions: kernels.map((kernel, i) => ({
+      minion: `web-${i}`, jid: '1', scannedAt: new Date(NOW), os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', kernel: null, kernelInstalled: null, kernelChecked: null, packages: 1, error: null,
+      findings: [{ vuln: { id: 'CVE-1', summary: '', cves: [], severity: 'critical' as const, score: null, fixed: {} }, package: 'linux', version: '1', binaries: [], fixed: '2', kernel }],
+    })),
+  })
+
+  it('counts the ones only on kernels that are not running apart', () => {
+    expect(vulnScanSummary(report('not-running'), '1', 1)).toEqual({ scanned: 1, notCovered: 0, affected: 0, critical: 0, high: 0, fixable: 0, inactive: 1, noreturn: 0 })
+    // one that is also where it counts is counted there, and only on the minion that has it there
+    for (const kernels of [['not-running', 'running'], ['running', 'not-running'], ['unmatched', 'not-running'], [null, 'not-running']] as const)
+      expect(vulnScanSummary(report(...kernels), '1', 2), String(kernels)).toMatchObject({ affected: 1, critical: 1, fixable: 1, inactive: 0 })
+  })
+
+  it('names them in the message, which goes by the others', () => {
+    const message = (found: object) => vulnMessage('nightly', '*', { scanned: 2, notCovered: 0, affected: 0, critical: 0, high: 0, fixable: 0, noreturn: 0, ...found }, null)
+    expect(message({ inactive: 1 })).toMatchObject({ severity: 'info', title: 'Vulnerabilities "nightly": nothing critical or high on 2 minions, 1 only on a kernel not running' })
+    expect(message({ affected: 1, high: 2, fixable: 1, inactive: 3 })).toMatchObject({ severity: 'warning', title: 'Vulnerabilities "nightly": 2 high on 1 minion, 1 with a fix, 3 more only on a kernel not running' })
+    expect(message({ affected: 1, high: 2, fixable: 1, inactive: 0 }).title).toBe('Vulnerabilities "nightly": 2 high on 1 minion, 1 with a fix')
+    expect(message({}).title).toBe('Vulnerabilities "nightly": nothing critical or high on 2 minions')
   })
 })
 
 describe('findingTotals', () => {
-  const finding = (id: string, cves: string[], version = '1') => ({ vuln: { id, summary: '', cves, severity: 'high' as const, score: null, fixed: {} }, package: 'openssl', version, binaries: [], fixed: null })
+  const finding = (id: string, cves: string[], version = '1') => ({ vuln: { id, summary: '', cves, severity: 'high' as const, score: null, fixed: {} }, package: 'openssl', version, binaries: [], fixed: null, kernel: null })
 
   it('counts each CVE once and every finding', () => {
     // two versions on one minion, one of them on another too
@@ -159,8 +222,6 @@ describe('findingTotals', () => {
     expect(findingTotals([{ findings: [finding('ALSA-3', []), finding('ALSA-3', [], '2'), finding('ALSA-4', [])] }])).toEqual({ cves: 2, findings: 3 })
   })
 })
-
-const NOW = Date.UTC(2026, 10, 1, 11)
 
 /**
  * A fake OSV.dev: which vulnerabilities affect which `name@version`, and the records. The packages in
@@ -198,13 +259,15 @@ function fakeOsv(affects: Record<string, string[]>, records: Record<string, obje
 
 /**
  * A fully updated Ubuntu 26.04 host: an older kernel is still installed next to the current one, most
- * of its CVEs are in both and none has a fix yet, and openssl is the one package to upgrade.
- * `affects` and `records` go to fakeOsv().
+ * of its CVEs are in both and none has a fix yet but one, which the current kernel fixed, and openssl
+ * is the one package to upgrade. `uname` is the running kernel: the current one by default, null for
+ * a scan from before it was printed. `affects` and `records` go to fakeOsv().
  */
-function patchedUbuntu() {
+function patchedUbuntu(uname: string | null = '7.0.0-56-generic') {
   const ratings = ['critical', 'high', 'medium', 'medium', 'low', 'negligible']
   const kernel = Array.from({ length: 60 }, (_, i) => ({ id: `UBUNTU-CVE-2026-${40001 + i}`, rating: ratings[i % ratings.length] }))
   const openssl = 'UBUNTU-CVE-2026-50001'
+  const fixedKernel = 'UBUNTU-CVE-2026-30001'
   const record = (id: string, rating: string, details: string, affected: [ecosystem: string, name: string, fixed?: string][]) => ({
     id,
     upstream: [id.replace('UBUNTU-', '')],
@@ -215,7 +278,7 @@ function patchedUbuntu() {
   const ids = kernel.map((k) => k.id)
   return {
     inventory: inventory(
-      'ubuntu\t26.04\t26.04 LTS (Resolute Raccoon)',
+      `ubuntu\t26.04\t26.04 LTS (Resolute Raccoon)${uname === null ? '' : `\nkernel\t${uname}`}`,
       'linux\t7.0.0-48.48\tlinux-modules-7.0.0-48-generic',
       'linux\t7.0.0-48.48\tlinux-headers-7.0.0-48-generic',
       'linux\t7.0.0-56.56\tlinux-modules-7.0.0-56-generic',
@@ -224,19 +287,30 @@ function patchedUbuntu() {
       'openssl\t3.5.5-1ubuntu3\tlibssl3t64',
       'bash\t5.3-2ubuntu1\tbash',
     ),
-    /** the kernel CVEs without a fix: all of them in -48, the first 48 in -56 too */
+    /** the kernel CVEs without a fix: all of them in -48, the first 48 in -56 too, and nothing tells about the rest there */
     unfixed: ids,
+    /** the critical one that's only in -48, and fixed in -56 */
+    fixedKernel,
     /** the one with a fix on 26.04, and none on 24.04 */
     fixable: openssl,
-    affects: { 'linux@7.0.0-48.48': ids, 'linux@7.0.0-56.56': ids.slice(0, 48), 'openssl@3.5.5-1ubuntu3': [openssl] } as Record<string, string[]>,
+    affects: { 'linux@7.0.0-48.48': [...ids, fixedKernel], 'linux@7.0.0-56.56': ids.slice(0, 48), 'openssl@3.5.5-1ubuntu3': [openssl] } as Record<string, string[]>,
     records: Object.fromEntries(
       [
         ...kernel.map((k) => record(k.id, k.rating, 'A flaw in the kernel', [['Ubuntu:26.04:LTS', 'linux']])),
+        record(fixedKernel, 'critical', 'A flaw in the kernel', [['Ubuntu:26.04:LTS', 'linux', '7.0.0-56.56']]),
         record(openssl, 'high', 'A flaw in openssl', [['Ubuntu:26.04:LTS', 'openssl', '3.5.5-1ubuntu3.1'], ['Ubuntu:24.04:LTS', 'openssl']]),
       ].map((r) => [r.id, r]),
     ),
   }
 }
+
+/** A critical flaw in a kernel: the version it's fixed in by package, or null without a fix. */
+const kernelFlaw = (id: string, ecosystem: string, fixed: Record<string, string | null>) => ({
+  id,
+  details: 'A flaw in the kernel',
+  severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+  affected: Object.entries(fixed).map(([name, f]) => ({ package: { name, ecosystem }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, ...(f ? [{ fixed: f }] : [])] }] })),
+})
 
 describe('OsvClient', () => {
   const ask = (...keys: string[]) => keys.map((k) => ({ ecosystem: 'Ubuntu:26.04:LTS', name: k.split('@')[0], version: k.split('@')[1] }))
@@ -345,7 +419,7 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
       ['DEBIAN-CVE-2024-1', 'openssl', ['libssl3'], '3.0.15-1~deb12u1'],
       ['DEBIAN-CVE-2024-2', 'bash', ['bash'], null],
     ])
-    expect(severityCounts(by.web.findings)).toEqual({ critical: 1, high: 0, medium: 0, low: 1, unknown: 0, fixable: 1 })
+    expect(severityCounts(by.web.findings)).toEqual({ critical: 1, high: 0, medium: 0, low: 1, unknown: 0, fixable: 1, inactive: 0 })
     expect(by.win.error).toBe("'/bin/sh' is not recognized")
     expect(by.arch.error).toBe('OSV.dev has no vulnerability data for arch')
     // three package versions in the fleet, asked once; each record fetched once
@@ -451,6 +525,279 @@ describe.each(testDialects)('VulnService (%s)', (dialect) => {
     const off = new VulnService(db, schema, fakeOsv(affects, records).client, { now: () => now })
     expect(await off.overdueCount()).toBeNull()
     expect(await off.deadlineNotices()).toEqual({ soon: [], overdue: [] })
+  })
+
+  it('stops the clock of a kernel once a newer one runs, not when it is only installed', async () => {
+    const { db, schema, scan } = await setup()
+    const DAY = 86400_000
+    const host = (uname: string, ...kernels: string[]) => ({ web: { ret: inventory(`ubuntu\t26.04\t26.04 LTS (Resolute Raccoon)\nkernel\t${uname}`, ...kernels.map((abi) => `linux\t7.0.0-${abi}.${abi}\tlinux-modules-7.0.0-${abi}-generic`)) } })
+    // the newer one has a minor one without a fix
+    const osv = fakeOsv({ 'linux@7.0.0-48.48': ['UBUNTU-CVE-2026-30001'], 'linux@7.0.0-56.56': ['UBUNTU-CVE-2026-40005'] }, patchedUbuntu().records)
+    let now = NOW
+    let reachable = true
+    const client = new OsvClient('https://osv.test', (url, init) => (reachable ? osv.fetchFn(url, init) : Promise.reject(new Error('offline'))))
+    const svc = new VulnService(db, schema, client, { now: () => now, fixDeadlines: { critical: 7 } })
+    const clocks = async () => (await db.select().from(schema.vulnFix)).map((r) => [r.vulnId, r.minion, +r.since - NOW])
+    /** the report after one more scan */
+    const rescan = async (jid: string, minute: number, returns: ReturnType<typeof host>) => {
+      await scan(jid, minute, returns)
+      now += 60_000
+      await svc.get()
+      return (await svc.get()).report!
+    }
+
+    const first = await rescan('1', 0, host('7.0.0-48-generic', '48'))
+    expect(await clocks()).toEqual([['UBUNTU-CVE-2026-30001', 'web', 60_000]])
+    expect([...(await svc.dueDates(first)).values()]).toEqual([new Date(NOW + 60_000 + 7 * DAY)])
+
+    // upgraded, but not rebooted: the old kernel still runs, so the clock does too
+    const upgraded = await rescan('2', 5, host('7.0.0-48-generic', '48', '56'))
+    expect(await clocks()).toEqual([['UBUNTU-CVE-2026-30001', 'web', 60_000]])
+    expect((await svc.dueDates(upgraded)).size).toBe(1)
+    now = NOW + 5 * DAY
+    expect((await svc.deadlineNotices()).soon).toMatchObject([{ vulnId: 'UBUNTU-CVE-2026-30001', minion: 'web' }])
+    now = NOW + 8 * DAY
+    expect(await svc.overdueCount()).toBe(1)
+    const fixableToday = async () => (await svc.trend(0)).map((d) => [d.critical, d.fixable])
+    expect(await fixableToday()).toEqual([[1, 1]])
+
+    // rebooted: the old one is still installed and listed, without a deadline. A report that misses
+    // answers from OSV.dev stops no clock, but this one is no longer announced or counted
+    await svc.get() // the rebuild that the count started, so the cached answers are from before the next line
+    now += 12 * 3600_000 + 60_000
+    reachable = false
+    const rebooted = await rescan('3', 10, host('7.0.0-56-generic', '48', '56'))
+    expect(rebooted.error).toContain('offline')
+    expect(rebooted.minions[0].findings).toMatchObject([{ version: '7.0.0-48.48', fixed: '7.0.0-56.56', kernel: 'not-running' }, { version: '7.0.0-56.56', fixed: null, kernel: 'running' }])
+    expect(await clocks()).toHaveLength(1)
+    expect((await svc.dueDates(rebooted)).size).toBe(0)
+    expect(await svc.overdueCount()).toBe(0)
+    expect(await svc.deadlineNotices()).toEqual({ soon: [], overdue: [] })
+    reachable = true
+    await rescan('4', 15, host('7.0.0-56-generic', '48', '56'))
+    expect(await clocks()).toEqual([])
+    expect(await fixableToday()).toEqual([[1, 0]])
+
+    // it starts again when the old one is booted again
+    await rescan('5', 20, host('7.0.0-48-generic', '48', '56'))
+    expect(await clocks()).toHaveLength(1)
+  })
+
+  it('keeps the clock of the only kernel OSV.dev knows, when it does not know the running one', async () => {
+    const { db, schema, scan } = await setup()
+    const DAY = 86400_000
+    const id = 'DEBIAN-CVE-2026-60001'
+    const unfixed = 'DEBIAN-CVE-2026-60002'
+    const record = (id: string, fixed?: string) => ({ id, details: 'A flaw in the kernel', severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }], affected: [{ package: { name: 'linux', ecosystem: 'Debian:12' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, ...(fixed ? [{ fixed }] : [])] }] }] })
+    // it has nothing about linux-signed-amd64
+    const osv = fakeOsv({ 'linux@6.1.196-1': [id, unfixed], 'linux@6.1.197-1': [id, unfixed] }, { [id]: record(id, '6.1.198-1'), [unfixed]: record(unfixed) })
+    const host = (uname: string, ...lines: string[]) => ({ web: { ret: inventory(`debian\t12\t12 (bookworm)\nkernel\t${uname}`, ...lines) } })
+    const [OLD, NEW] = ['linux-signed-amd64\t6.1.196+1\tlinux-image-6.1.0-60-amd64', 'linux-signed-amd64\t6.1.197+1\tlinux-image-6.1.0-61-amd64']
+    let now = NOW
+    const svc = new VulnService(db, schema, osv.client, { now: () => now, fixDeadlines: { critical: 7 } })
+    const rescan = async (jid: string, minute: number, returns: ReturnType<typeof host>) => {
+      await scan(jid, minute, returns)
+      now += 60_000
+      await svc.get()
+      return (await svc.get()).report!
+    }
+    const clocks = async () => (await db.select().from(schema.vulnFix)).map((r) => [r.vulnId, +r.since - NOW])
+    const labels = async (of = svc) => Object.fromEntries((await of.minionPackages('web'))!.packages.map((p) => [`${p.name} ${p.version}`, p.kernel]))
+
+    const first = await rescan('1', 0, host('6.1.0-60-amd64', OLD, 'linux\t6.1.196-1\tlinux-libc-dev'))
+    expect(first.minions[0]).toMatchObject({ kernelInstalled: true, kernelChecked: true })
+    expect(await clocks()).toEqual([[id, 60_000]])
+
+    // upgraded, not rebooted: the libc headers went on to the new version, and nothing OSV.dev knows is left of the old one
+    const upgraded = await rescan('2', 5, host('6.1.0-60-amd64', OLD, NEW, 'linux\t6.1.197-1\tlinux-libc-dev'))
+    expect(upgraded.minions[0]).toMatchObject({ kernel: '6.1.0-60-amd64', kernelInstalled: true, kernelChecked: false, findings: [{ kernel: 'unmatched' }, { kernel: 'unmatched' }] })
+    expect(severityCounts(upgraded.minions[0].findings)).toMatchObject({ critical: 2, fixable: 1, inactive: 0 })
+    expect(vulnScanSummary(upgraded, '2', 1)).toMatchObject({ critical: 2, fixable: 1, inactive: 0 })
+    expect(await clocks()).toEqual([[id, 60_000]])
+    now = NOW + 8 * DAY
+    expect((await svc.deadlineNotices()).overdue).toMatchObject([{ vulnId: id, minion: 'web' }])
+    const unchecked = { 'linux 6.1.197-1': 'unmatched', 'linux-signed-amd64 6.1.196+1': 'running', 'linux-signed-amd64 6.1.197+1': 'unmatched' }
+    expect(await labels()).toEqual(unchecked)
+    // the same from the saved report
+    expect(await labels(new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => now, builds: false }))).toEqual(unchecked)
+
+    const rebooted = await rescan('3', 10, host('6.1.0-61-amd64', OLD, NEW, 'linux\t6.1.197-1\tlinux-libc-dev'))
+    expect(rebooted.minions[0]).toMatchObject({ kernelChecked: true, findings: [{ kernel: 'running' }, { kernel: 'running' }] })
+    const checked = { 'linux 6.1.197-1': 'running', 'linux-signed-amd64 6.1.196+1': 'not-running', 'linux-signed-amd64 6.1.197+1': 'running' }
+    expect(await labels()).toEqual(checked)
+    // it stays checked when all its risks are accepted
+    for (const vulnId of [id, unfixed]) await svc.accept({ vulnId, note: 'isolated', acceptedBy: 'ops', acceptedAt: new Date(now), expiresAt: null })
+    expect((await svc.get()).report!.minions[0]).toMatchObject({ kernelChecked: true, findings: [] })
+    expect(await labels()).toEqual(checked)
+  })
+
+  it('has a kernel that is not running count, unless OSV.dev settles the vulnerability for the running one', async () => {
+    const { db, schema, scan } = await setup()
+    const [NOBLE, TRIXIE, EL] = ['Ubuntu:24.04:LTS', 'Debian:13', 'Rocky Linux:9']
+    const [A, B, C] = ['5.14.0-570.12.1.el9_6', '5.14.0-570.22.1.el9_6', '5.14.0-570.30.1.el9_6']
+    const flaws = [
+      kernelFlaw('FIXED', NOBLE, { linux: '6.8.0-163.163', 'linux-hwe-7.0': '7.0.0-43.43~24.04.1' }),
+      kernelFlaw('OPEN', NOBLE, { linux: '6.8.0-163.163', 'linux-hwe-7.0': null, 'linux-nvidia-6.14': null }),
+      // not a word about other sources
+      kernelFlaw('GA', NOBLE, { linux: '6.8.0-163.163' }),
+      kernelFlaw('DEB-FIXED', TRIXIE, { linux: '6.12.100-1' }),
+      kernelFlaw('DEB-OPEN', TRIXIE, { linux: null }),
+      // most of Rocky's advisories only name the metapackage
+      kernelFlaw('EL-1', EL, { kernel: B }),
+      kernelFlaw('EL-2', EL, { kernel: C }),
+      kernelFlaw('EL-3', EL, { kernel: B, 'kernel-64k-core': B }),
+    ]
+    const osv = fakeOsv(
+      {
+        'linux@6.8.0-100.100': ['FIXED', 'OPEN', 'GA'],
+        'linux@6.8.0-162.162': ['FIXED', 'OPEN', 'GA'],
+        'linux-hwe-7.0@7.0.0-56.56~24.04.1': ['OPEN'],
+        'linux-nvidia-6.14@6.14.0-1015.15': ['OPEN'],
+        // listed, but the record can't be had
+        'linux-gcp@6.8.0-1020.22': ['GONE'],
+        // versions of other series, taken for later than every fix of this one
+        'linux@6.16.0-061600.202507272138': ['OPEN'],
+        'linux@6.12.90-1': ['DEB-FIXED', 'DEB-OPEN'],
+        'linux@6.12.124-1': ['DEB-OPEN'],
+        'linux@6.17.8-1~bpo13+1': ['DEB-OPEN'],
+        'linux@6.17.8-1': ['DEB-OPEN'],
+        'linux@6.8.12-060812.202405300740': ['OPEN'],
+        'linux@6.17.0-061700rc3.202508241638': ['OPEN'],
+        'linux@7.0.0-56.56': ['OPEN'],
+        [`kernel@${A}`]: ['EL-1', 'EL-2', 'EL-3'],
+        [`kernel@${B}`]: ['EL-2'],
+      },
+      Object.fromEntries(flaws.map((f) => [f.id, f])),
+    )
+    const host = (os: string, uname: string, ...lines: string[]) => ({ ret: inventory(`${os}\nkernel\t${uname}`, ...lines.map((l) => l.split(' ').join('\t'))) })
+    const ubuntu = (uname: string, ...lines: string[]) => host('ubuntu\t24.04\t24.04.3 LTS (Noble Numbat)', uname, 'linux 6.8.0-100.100 linux-modules-6.8.0-100-generic', ...lines)
+    const debian = (uname: string, ...lines: string[]) => host('debian\t13\t13 (trixie)', uname, 'linux 6.12.90-1 linux-headers-6.12.90+deb13-amd64', 'linux-signed-amd64 6.12.90+1 linux-image-6.12.90+deb13-amd64', ...lines)
+    const rocky = (uname: string, ...lines: string[]) => host('rocky\t9.6\t9.6 (Blue Onyx)', uname, `kernel ${A} kernel`, `kernel-core ${A} kernel-core`, ...lines)
+    await scan('1', 0, {
+      hwe: ubuntu('7.0.0-56-generic', 'linux-hwe-7.0 7.0.0-56.56~24.04.1 linux-modules-7.0.0-56-generic'),
+      // tracked in part: no word about a flaw isn't that it's fixed
+      nvidia: ubuntu('6.14.0-1015-nvidia', 'linux-nvidia-6.14 6.14.0-1015.15 linux-modules-6.14.0-1015-nvidia'),
+      mainline: ubuntu('6.16.0-061600-generic', 'linux 6.16.0-061600.202507272138 linux-modules-6.16.0-061600-generic'),
+      gcp: ubuntu('6.8.0-1020-gcp', 'linux-gcp 6.8.0-1020.22 linux-modules-6.8.0-1020-gcp'),
+      // the running one is older than the fix, so what is in both counts for it
+      ga: ubuntu('6.8.0-162-generic', 'linux 6.8.0-162.162 linux-modules-6.8.0-162-generic'),
+      debian: debian('6.12.124+deb13-amd64', 'linux 6.12.124-1 linux-headers-6.12.124+deb13-amd64', 'linux-signed-amd64 6.12.124+1 linux-image-6.12.124+deb13-amd64'),
+      backport: debian('6.17.8+deb13-amd64', 'linux 6.17.8-1~bpo13+1 linux-headers-6.17.8+deb13-amd64', 'linux-signed-amd64 6.17.8+1~bpo13+1 linux-image-6.17.8+deb13-amd64'),
+      // the same without a version that says so: from Debian testing, a mainline build of the same series,
+      // a release candidate, and the kernel of a later Ubuntu
+      testing: debian('6.17.8+deb14-amd64', 'linux 6.17.8-1 linux-headers-6.17.8+deb14-amd64', 'linux-signed-amd64 6.17.8+1 linux-image-6.17.8+deb14-amd64'),
+      'mainline-same': ubuntu('6.8.12-060812-generic', 'linux 6.8.12-060812.202405300740 linux-modules-6.8.12-060812-generic'),
+      'mainline-rc': ubuntu('6.17.0-061700rc3-generic', 'linux 6.17.0-061700rc3.202508241638 linux-modules-6.17.0-061700rc3-generic'),
+      later: ubuntu('7.0.0-56-generic', 'linux 7.0.0-56.56 linux-modules-7.0.0-56-generic'),
+      rocky: rocky(`${B}.x86_64`, `kernel ${B} kernel`, `kernel-core ${B} kernel-core`),
+      // booted into the older one, whose metapackage is gone
+      'rocky-core': host('rocky\t9.6\t9.6 (Blue Onyx)', `${A}.x86_64`, `kernel-core ${A} kernel-core`, `kernel ${B} kernel`, `kernel-core ${B} kernel-core`),
+      'rocky-64k': rocky(`${B}.aarch64+64k`, `kernel-64k-core ${B} kernel-64k-core`),
+      // no labels here, and nothing from OSV.dev about sid
+      alpine: host('alpine\t3.22.1\t', '6.12.40-0-lts', 'linux-lts 6.12.40-r0 linux-lts'),
+      sid: host('debian\t\t', '6.17.8+deb14-amd64', 'linux-signed-amd64 6.17.8+1 linux-image-6.17.8+deb14-amd64'),
+    })
+    const svc = new VulnService(db, schema, osv.client, { now: () => NOW })
+    const report = (await svc.get()).report!
+    const uses = (minion: string) => Object.fromEntries(report.minions.find((m) => m.minion === minion)!.findings.map((f) => [`${f.vuln.id} ${f.version}`, f.kernel]))
+    const [GA, [HWE, NVIDIA]] = ['6.8.0-100.100', ['7.0.0-56.56~24.04.1', '6.14.0-1015.15']]
+    expect(uses('hwe')).toEqual({ [`FIXED ${GA}`]: 'not-running', [`OPEN ${GA}`]: 'not-running', [`GA ${GA}`]: 'unmatched', [`OPEN ${HWE}`]: 'running' })
+    expect(uses('nvidia')).toEqual({ [`FIXED ${GA}`]: 'unmatched', [`OPEN ${GA}`]: 'not-running', [`GA ${GA}`]: 'unmatched', [`OPEN ${NVIDIA}`]: 'running' })
+    expect(uses('mainline')).toEqual({ [`FIXED ${GA}`]: 'unmatched', [`OPEN ${GA}`]: 'unmatched', [`GA ${GA}`]: 'unmatched', 'OPEN 6.16.0-061600.202507272138': 'running' })
+    expect(uses('ga')).toEqual(Object.fromEntries(['FIXED', 'OPEN', 'GA'].flatMap((id) => [[`${id} ${GA}`, 'not-running'], [`${id} 6.8.0-162.162`, 'running']])))
+    expect(uses('debian')).toEqual({ 'DEB-FIXED 6.12.90-1': 'not-running', 'DEB-OPEN 6.12.90-1': 'not-running', 'DEB-OPEN 6.12.124-1': 'running' })
+    expect(uses('backport')).toEqual({ 'DEB-FIXED 6.12.90-1': 'unmatched', 'DEB-OPEN 6.12.90-1': 'unmatched', 'DEB-OPEN 6.17.8-1~bpo13+1': 'running' })
+    expect(uses('testing')).toEqual({ 'DEB-FIXED 6.12.90-1': 'unmatched', 'DEB-OPEN 6.12.90-1': 'unmatched', 'DEB-OPEN 6.17.8-1': 'running' })
+    for (const minion of ['mainline-same', 'mainline-rc', 'later']) expect(uses(minion), minion).toMatchObject({ [`FIXED ${GA}`]: 'unmatched', [`OPEN ${GA}`]: 'unmatched', [`GA ${GA}`]: 'unmatched' })
+    expect(uses('rocky')).toEqual({ [`EL-1 ${A}`]: 'not-running', [`EL-2 ${A}`]: 'not-running', [`EL-3 ${A}`]: 'not-running', [`EL-2 ${B}`]: 'running' })
+    expect(uses('rocky-core')).toEqual({ [`EL-2 ${B}`]: 'unmatched' })
+    expect(uses('rocky-64k')).toEqual({ [`EL-1 ${A}`]: 'unmatched', [`EL-2 ${A}`]: 'unmatched', [`EL-3 ${A}`]: 'not-running' })
+    expect(report.minions.filter((m) => m.kernelChecked === false).map((m) => m.minion).sort()).toEqual(['backport', 'gcp', 'later', 'mainline', 'mainline-rc', 'mainline-same', 'rocky-64k', 'rocky-core', 'testing'])
+    for (const minion of ['alpine', 'sid']) expect(report.minions.find((m) => m.minion === minion), minion).toMatchObject({ kernel: expect.stringMatching(/^6\./), kernelInstalled: null, kernelChecked: null })
+    // a package has one label: the vulnerability that counts decides
+    const label = async (minion: string, version: string) => (await svc.minionPackages(minion))!.packages.find((p) => p.version === version)!.kernel
+    const all = async () => [await label('hwe', GA), await label('ga', GA), await label('nvidia', GA), await label('rocky', A)]
+    expect(await all()).toEqual(['unmatched', 'not-running', 'unmatched', 'not-running'])
+    // also when its risk is accepted
+    for (const vulnId of ['GA', 'FIXED']) await svc.accept({ vulnId, note: 'isolated', acceptedBy: 'ops', acceptedAt: new Date(NOW), expiresAt: null })
+    expect((await svc.get()).report!.minions.find((m) => m.minion === 'hwe')!.findings.map((f) => f.vuln.id)).toEqual(['OPEN', 'OPEN'])
+    expect(await all()).toEqual(['unmatched', 'not-running', 'unmatched', 'not-running'])
+  })
+
+  it('has the old kernel count after a reboot into one that OSV.dev was not asked about yet', async () => {
+    const { db, schema, scan } = await setup()
+    const [A, B, C] = ['5.14.0-570.12.1.el9_6', '5.14.0-570.22.1.el9_6', '5.14.0-570.30.1.el9_6']
+    const flaws = { 'ALSA-1': kernelFlaw('ALSA-1', 'AlmaLinux:9', { kernel: B }), 'ALSA-2': kernelFlaw('ALSA-2', 'AlmaLinux:9', { kernel: C }) }
+    const osv = fakeOsv({ [`kernel@${A}`]: ['ALSA-1', 'ALSA-2'], [`kernel@${B}`]: ['ALSA-2'] }, flaws)
+    const down = new OsvClient('https://osv.test', async () => Promise.reject(new Error('offline')))
+    const host = (running: string, ...versions: string[]) => ({ web: { ret: inventory(`almalinux\t9.6\t9.6 (Sage Margay)\nkernel\t${running}.x86_64`, ...versions.map((v) => `kernel\t${v}\tkernel`)) } })
+    const report = async (client: OsvClient, now: number) => (await new VulnService(db, schema, client, { now: () => now }).get()).report!.minions[0]
+    const uses = (m: VulnReport['minions'][number]) => m.findings.map((f) => `${f.vuln.id} ${f.version} ${f.kernel}`)
+    await scan('1', 0, host(A, A))
+    expect(uses(await report(osv.client, NOW))).toEqual([`ALSA-1 ${A} running`, `ALSA-2 ${A} running`])
+
+    await scan('2', 5, host(B, A, B))
+    const offline = await report(down, NOW)
+    expect(offline).toMatchObject({ kernelInstalled: true, kernelChecked: false })
+    expect(uses(offline)).toEqual([`ALSA-1 ${A} unmatched`, `ALSA-2 ${A} unmatched`])
+
+    const back = await report(osv.client, NOW + 60_000)
+    expect(back).toMatchObject({ kernelInstalled: true, kernelChecked: true })
+    expect(uses(back)).toEqual([`ALSA-1 ${A} not-running`, `ALSA-2 ${A} not-running`, `ALSA-2 ${B} running`])
+  })
+
+  it('goes by the version with the fix when the answer about the running kernel is the older one', async () => {
+    const { db, schema, scan } = await setup()
+    const eco = 'Ubuntu:26.04:LTS'
+    const flaws = { OLD: kernelFlaw('OLD', eco, { linux: '7.0.0-50.50' }), NEW: kernelFlaw('NEW', eco, { linux: '7.0.0-60.60' }) }
+    const host = (abi: number, ...abis: number[]) => ({ web: { ret: inventory(`ubuntu\t26.04\t26.04 LTS\nkernel\t7.0.0-${abi}-generic`, ...abis.map((n) => `linux\t7.0.0-${n}.${n}\tlinux-modules-7.0.0-${n}-generic`)) } })
+    const before = fakeOsv({ 'linux@7.0.0-48.48': ['OLD'] }, flaws)
+    const after = fakeOsv({ 'linux@7.0.0-48.48': ['OLD', 'NEW'], 'linux@7.0.0-56.56': ['NEW'] }, flaws)
+    const uses = async (osv: typeof before, hours: number) => {
+      const svc = new VulnService(db, schema, osv.client, { now: () => NOW + hours * 3600_000 })
+      return (await svc.get()).report!.minions[0].findings.map((f) => `${f.vuln.id} ${f.version} ${f.kernel}`)
+    }
+    await scan('1', 0, host(48, 48))
+    await uses(before, 0)
+    await scan('2', 5, host(56, 48, 56))
+    expect(await uses(before, 8)).toEqual(['OLD 7.0.0-48.48 not-running'])
+    // NEW came out since. Only the old kernel's answer is due to be asked again, so only that one has it
+    expect(await uses(after, 13)).toEqual(['OLD 7.0.0-48.48 not-running', 'NEW 7.0.0-48.48 unmatched'])
+    expect(await uses(after, 21)).toEqual(['OLD 7.0.0-48.48 not-running', 'NEW 7.0.0-48.48 not-running', 'NEW 7.0.0-56.56 running'])
+  })
+
+  it('loads a report saved before kernels were told apart, and counts it as it did then', async () => {
+    const { db, schema, scan } = await setup()
+    const host = patchedUbuntu()
+    await scan('1', 0, { web: { ret: host.inventory } })
+    await new VulnService(db, schema, fakeOsv(host.affects, host.records).client, { now: () => NOW }).get()
+    /** what an instance that only reads the saved report shows */
+    const reader = () => new VulnService(db, schema, fakeOsv({}, {}).client, { now: () => NOW + 11_000, builds: false })
+    const shown = async () => (await reader().get()).report!.minions[0]
+    const now = await shown()
+    expect(now).toMatchObject({ minion: 'web', kernel: '7.0.0-56-generic', kernelInstalled: true, kernelChecked: true })
+    expect([...new Set(now.findings.map((f) => f.kernel))]).toEqual(['not-running', 'unmatched', 'running', null])
+    expect(severityCounts(now.findings)).toMatchObject({ fixable: 1, inactive: 1 })
+
+    // the same report as the version before saved it
+    const t = schema.vulnReport
+    const [row] = await db.select().from(t).where(eq(t.id, 'current'))
+    const saved = JSON.parse(row.data) as { minions: Array<{ kernel?: string; kernelInstalled?: boolean; kernelChecked?: boolean; findings: unknown[][] }> }
+    for (const m of saved.minions) {
+      delete m.kernel
+      delete m.kernelInstalled
+      delete m.kernelChecked
+      for (const f of m.findings) expect(f.splice(5)).toHaveLength(1)
+    }
+    await db.update(t).set({ data: JSON.stringify(saved) }).where(eq(t.id, 'current'))
+
+    const before = await shown()
+    expect(before).toMatchObject({ minion: 'web', kernel: null, kernelInstalled: null, kernelChecked: null })
+    expect(before.findings).toHaveLength(110)
+    expect([...new Set(before.findings.map((f) => f.kernel))]).toEqual([null])
+    expect(severityCounts(before.findings)).toMatchObject({ fixable: 2, inactive: 0 })
+    // the inventory names the running kernel, but the packages have no other labels than the findings
+    expect(new Set((await reader().minionPackages('web'))!.packages.map((p) => p.kernel))).toEqual(new Set([null]))
   })
 
   it('only shows what a worker built on an instance that does not build (ROLE=web)', async () => {
@@ -578,7 +925,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
   })
 
   /** The API after one scan that returned these inventories by minion, asked as a viewer who sees `visibleTo()`. */
-  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>, visibleTo?: () => Promise<Set<string> | null>) {
+  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>, { visibleTo, fixDeadlines }: { visibleTo?: () => Promise<Set<string> | null>; fixDeadlines?: FixDeadlines } = {}) {
     const opened = await openTestDatabase(dialect)
     close = opened.close
     const { db, schema } = opened
@@ -590,7 +937,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
       c.set('user', { id: 'ann', name: 'ann', username: 'ann', role: 'viewer' })
       await next()
     })
-    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW }), visibleTo }))
+    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW, fixDeadlines }), visibleTo }))
     return (path: string) => app.request(`/api${path}`)
   }
 
@@ -600,30 +947,144 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const old = inventory('ubuntu\t24.04\t24.04.3 LTS (Noble Numbat)', 'openssl\t3.0.13-0ubuntu3.6\tlibssl3t64')
     const get = await scanned({ 'web-01': host.inventory, 'old-01': old }, fakeOsv({ ...host.affects, 'openssl@3.0.13-0ubuntu3.6': [host.fixable] }, host.records))
 
-    const { vulns, minions } = (await (await get('/vulns')).json()) as { vulns: { id: string; severity: string; packages: string[]; minions: number; fixable: number }[]; minions: { minion: string; counts: object }[] }
+    const { vulns, minions } = (await (await get('/vulns')).json()) as { vulns: { id: string; severity: string; packages: string[]; kernel: string | null; minions: number; fixable: number }[]; minions: { minion: string; counts: object }[] }
     // a fix on one of its two minions is a fix
-    expect(vulns.filter((v) => v.fixable > 0)).toMatchObject([{ id: host.fixable, severity: 'high', packages: ['openssl'], minions: 2, fixable: 1 }])
-    const unfixed = vulns.filter((v) => v.fixable === 0)
-    expect(unfixed.map((v) => v.id).sort()).toEqual(host.unfixed)
+    expect(vulns.filter((v) => v.fixable > 0)).toMatchObject([{ id: host.fixable, severity: 'high', packages: ['openssl'], kernel: null, minions: 2, fixable: 1 }])
+    // the running kernel has the first 48 too, and nothing tells that it doesn't have the rest
+    const unfixed = vulns.filter((v) => v.fixable === 0 && v.kernel !== 'not-running').sort((a, b) => a.id.localeCompare(b.id))
+    expect(unfixed.map((v) => v.id)).toEqual(host.unfixed)
+    expect(unfixed.map((v) => v.kernel)).toEqual(host.unfixed.map((_, i) => (i < 48 ? 'running' : 'unmatched')))
     expect(unfixed.filter((v) => v.severity === 'critical')).toHaveLength(10)
     expect(unfixed.filter((v) => v.severity === 'high')).toHaveLength(10)
+    // the one that it has the fix of
+    expect(vulns.filter((v) => v.kernel === 'not-running').map((v) => v.id)).toEqual([host.fixedKernel])
+    expect(vulns).toHaveLength(1 + 60 + 1)
     // two kernel versions, each vulnerability counted once
     expect(minions.map((m) => [m.minion, m.counts])).toEqual([
-      ['old-01', { critical: 0, high: 1, medium: 0, low: 0, unknown: 0, fixable: 0 }],
-      ['web-01', { critical: 10, high: 11, medium: 20, low: 20, unknown: 0, fixable: 1 }],
+      ['old-01', { critical: 0, high: 1, medium: 0, low: 0, unknown: 0, fixable: 0, inactive: 0 }],
+      ['web-01', { critical: 11, high: 11, medium: 20, low: 20, unknown: 0, fixable: 1, inactive: 1 }],
     ])
 
     // the export has a row per minion and installed version, so there it's whether that minion has a fix
     const rows = async (query: string) => (await (await get(`/vulns/export${query}`)).text()).trim().split('\r\n').slice(1).map((l) => l.split(','))
     const installed = (list: string[][]) => [...new Set(list.map(([minion, , pkg, , version]) => `${minion} ${pkg} ${version}`))]
-    const [fix, noFix, all] = [await rows('?fix=1'), await rows('?fix=0'), await rows('')]
+    const [fix, noFix, inKernel, all] = [await rows('?fix=1'), await rows('?fix=0'), await rows('?fix=inactive'), await rows('')]
     expect(fix.map((r) => [r[0], r[2], r[5], r[9]])).toEqual([['web-01', 'openssl', host.fixable, '3.5.5-1ubuntu3.1']])
     expect(installed(noFix).sort()).toEqual(['old-01 openssl 3.0.13-0ubuntu3.6', 'web-01 linux 7.0.0-48.48', 'web-01 linux 7.0.0-56.56'])
     expect(noFix.every((r) => r[9] === '')).toBe(true)
-    expect([fix.length, noFix.length, all.length]).toEqual([1, 1 + 60 + 48, 110])
-    // with the other filters, and anything but 0 and 1 is no filter
+    expect(installed(inKernel)).toEqual(['web-01 linux 7.0.0-48.48'])
+    // the version with the fix is there, it just isn't one to install
+    expect(inKernel.filter((r) => r[9]).map((r) => [r[5], r[9]])).toEqual([[host.fixedKernel, '7.0.0-56.56']])
+    expect([fix.length, noFix.length, inKernel.length, all.length]).toEqual([1, 1 + 12 + 48, 48 + 1, 111])
+    // with the other filters, and anything else is no filter
     expect(await rows('?fix=0&severity=high&q=openssl')).toHaveLength(1)
-    expect(await rows('?fix=no')).toHaveLength(110)
+    expect(await rows('?fix=inactive&severity=critical')).toHaveLength(9)
+    expect(await rows('?fix=no')).toHaveLength(111)
+    // the last column tells the kernels apart
+    const column = (list: string[][]) => [...new Set(list.map((r) => `${r[2]} ${r[4]}: ${r[13]}`))].sort()
+    expect(column(all)).toEqual(['linux 7.0.0-48.48: not running', 'linux 7.0.0-48.48: running kernel unchecked', 'linux 7.0.0-56.56: running', 'openssl 3.0.13-0ubuntu3.6: ', 'openssl 3.5.5-1ubuntu3: '])
+  })
+
+  type Row = { id: string; package: string; version: string; fixed: string | null; kernel: string | null; dueAt: string | null }
+  const LIBC = 'linux\t7.0.0-44.44\tlinux-libc-dev'
+
+  it('labels the kernel that runs and the others, and leaves the others out of what can be fixed', async () => {
+    const host = patchedUbuntu()
+    // old libc headers, on a minion whose kernel comes from another source
+    const build = inventory('ubuntu\t26.04\t26.04 LTS\nkernel\t7.3.0-23-generic', 'linux-hwe-7.3\t7.3.0-23.23~26.04.1\tlinux-modules-7.3.0-23-generic', LIBC)
+    const affects = { ...host.affects, 'linux@7.0.0-44.44': [host.fixedKernel], 'linux-hwe-7.3@7.3.0-23.23~26.04.1': [host.unfixed[0]] }
+    const get = await scanned({ 'web-01': host.inventory, 'build-01': build }, fakeOsv(affects, host.records))
+    const json = async <T>(path: string) => (await (await get(path)).json()) as T
+    const of = (r: Row) => [r.version, r.fixed, r.kernel]
+
+    const web = await json<{ minion: object; findings: Row[] }>('/vulns/minions/web-01')
+    expect(web.minion).toMatchObject({ kernel: '7.0.0-56-generic', kernelInstalled: true, kernelChecked: true, counts: { fixable: 1, inactive: 1 } })
+    // the same vulnerability in both kernels, and the one the running kernel has fixed
+    expect(web.findings.filter((f) => f.id === host.unfixed[0]).map(of)).toEqual([['7.0.0-48.48', null, 'not-running'], ['7.0.0-56.56', null, 'running']])
+    expect(web.findings.filter((f) => f.id === host.fixedKernel).map(of)).toEqual([['7.0.0-48.48', '7.0.0-56.56', 'not-running']])
+    expect(web.findings.filter((f) => f.package === 'openssl').map(of)).toEqual([['3.5.5-1ubuntu3', '3.5.5-1ubuntu3.1', null]])
+
+    // upgrading the headers fixes them, so that vulnerability can be fixed on one of its two minions
+    const byId = await json<{ minions: (Row & { minion: string })[] }>(`/vulns/by-id/${host.fixedKernel}`)
+    expect(byId.minions.map((m) => [m.minion, ...of(m)])).toEqual([
+      ['build-01', '7.0.0-44.44', '7.0.0-56.56', 'not-a-kernel'],
+      ['web-01', '7.0.0-48.48', '7.0.0-56.56', 'not-running'],
+    ])
+    const { vulns } = await json<{ vulns: { id: string; kernel: string | null; minions: number; fixable: number }[] }>('/vulns')
+    const listed = (id: string) => vulns.filter((v) => v.id === id).map((v) => [v.kernel, v.minions, v.fixable])
+    expect(listed(host.fixedKernel)).toEqual([['not-a-kernel', 2, 1]])
+    expect(listed(host.unfixed[0])).toEqual([['running', 2, 0]])
+    expect(listed(host.unfixed[59])).toEqual([['unmatched', 1, 0]])
+    expect(listed(host.fixable)).toEqual([[null, 1, 1]])
+
+    // the packages of a minion, for its page
+    const { packages, kernelChecked } = await json<{ kernelChecked: boolean | null; packages: { name: string; version: string; kernel: string | null; vulns: number; fixable: number }[] }>('/vulns/minions/web-01/packages')
+    expect(kernelChecked).toBe(true)
+    expect(packages.map((p) => [p.name, p.version, p.kernel, p.vulns, p.fixable])).toEqual([
+      ['bash', '5.3-2ubuntu1', null, 0, 0],
+      ['linux', '7.0.0-48.48', 'unmatched', 61, 0],
+      ['linux', '7.0.0-56.56', 'running', 48, 0],
+      ['openssl', '3.5.5-1ubuntu3', null, 1, 1],
+    ])
+
+    // Patches isn't told about the old kernel's fix, and the daily totals count openssl and the headers
+    const { minions } = await json<{ minions: Record<string, { packages: object }> }>('/vulns/fixes')
+    expect(Object.keys(minions['web-01'].packages)).toEqual(['libssl3t64'])
+    expect(Object.keys(minions['build-01'].packages)).toEqual(['linux-libc-dev'])
+    expect((await json<{ days: object[] }>('/vulns/trend')).days).toMatchObject([{ critical: 11, high: 11, fixable: 2, affected: 2 }])
+  })
+
+  it('gives a fix deadline to the running kernel only, when an older one has the same vulnerability', async () => {
+    const host = patchedUbuntu()
+    const id = host.fixedKernel
+    const kernels = inventory('ubuntu\t26.04\t26.04 LTS\nkernel\t7.0.0-48-generic', 'linux\t7.0.0-44.44\tlinux-modules-7.0.0-44-generic', 'linux\t7.0.0-48.48\tlinux-modules-7.0.0-48-generic')
+    const get = await scanned({ 'web-01': kernels }, fakeOsv({ 'linux@7.0.0-44.44': [id], 'linux@7.0.0-48.48': [id] }, host.records), { fixDeadlines: { critical: 7 } })
+    const json = async <T>(path: string) => (await (await get(path)).json()) as T
+    const due = new Date(NOW + 7 * 86400_000).toISOString()
+    const rows = (list: Row[]) => list.map((r) => [r.version, r.kernel, r.dueAt])
+    const both = [['7.0.0-44.44', 'not-running', null], ['7.0.0-48.48', 'running', due]]
+
+    const { vulns } = await json<{ vulns: object[] }>('/vulns')
+    expect(vulns).toMatchObject([{ id, kernel: 'running', minions: 1, fixable: 1, dueAt: due }])
+    expect(rows((await json<{ findings: Row[] }>('/vulns/minions/web-01')).findings)).toEqual(both)
+    expect(rows((await json<{ minions: Row[] }>(`/vulns/by-id/${id}`)).minions)).toEqual(both)
+    const exported = async (query: string) => (await (await get(`/vulns/export${query}`)).text()).trim().split('\r\n').slice(1).map((l) => l.split(',')).map((r) => [r[4], r[10], r[13]])
+    expect(await exported('')).toEqual([['7.0.0-44.44', '', 'not running'], ['7.0.0-48.48', due.slice(0, 10), 'running']])
+    expect(await exported('?due=any')).toEqual([['7.0.0-48.48', due.slice(0, 10), 'running']])
+  })
+
+  it('keeps counting the kernel it knows when OSV.dev has no records for the running one', async () => {
+    // linux-hwe-7.3 on Ubuntu 26.04
+    const host = patchedUbuntu('7.3.0-23-generic')
+    const get = await scanned({ 'web-01': host.inventory.replace('\npkg', '\npkg\tlinux-hwe-7.3\t7.3.0-23.23~26.04.1\tlinux-modules-7.3.0-23-generic\npkg') }, fakeOsv(host.affects, host.records))
+    const { minion, findings } = (await (await get('/vulns/minions/web-01')).json()) as { minion: object; findings: Row[] }
+    expect(minion).toMatchObject({ kernel: '7.3.0-23-generic', kernelInstalled: true, kernelChecked: false, counts: { fixable: 2, inactive: 0 } })
+    expect(new Set(findings.filter((f) => f.package === 'linux').map((f) => f.kernel))).toEqual(new Set(['unmatched']))
+    expect((await (await get('/vulns/export?fix=1&q=linux')).text()).trim().split('\r\n').slice(1).map((l) => l.split(',').at(-1))).toEqual(['running kernel unchecked'])
+    expect(await (await get('/vulns/fixes')).json()).toMatchObject({ minions: { 'web-01': { packages: { 'linux-modules-7.0.0-48-generic': [{ id: host.fixedKernel }] } } } })
+  })
+
+  it('counts every kernel as before when it cannot tell which one runs', async () => {
+    // in a container uname -r is the host's kernel; old-01 was scanned before the script printed it
+    const host = patchedUbuntu('6.10.14-linuxkit')
+    const get = await scanned({ 'ci-01': host.inventory, 'old-01': patchedUbuntu(null).inventory }, fakeOsv(host.affects, host.records))
+    const json = async <T>(path: string) => (await (await get(path)).json()) as T
+    const minion = async (id: string) => {
+      const { minion, findings } = await json<{ minion: { kernel: string | null; kernelInstalled: boolean | null; counts: { fixable: number; inactive: number } }; findings: Row[] }>(`/vulns/minions/${id}`)
+      return [minion.kernel, minion.kernelInstalled, minion.counts.fixable, minion.counts.inactive, [...new Set(findings.filter((f) => f.package === 'linux').map((f) => f.kernel))]]
+    }
+    expect(await minion('ci-01')).toEqual(['6.10.14-linuxkit', false, 2, 0, ['unmatched']])
+    expect(await minion('old-01')).toEqual([null, null, 2, 0, [null]])
+    // openssl and the old kernel's, on both
+    expect((await (await get('/vulns/export?fix=1')).text()).trim().split('\r\n').slice(1).map((l) => [l.split(',')[0], l.split(',')[2], l.split(',')[13]])).toEqual([
+      ['ci-01', 'linux', 'running kernel unchecked'],
+      ['ci-01', 'openssl', ''],
+      ['old-01', 'linux', ''],
+      ['old-01', 'openssl', ''],
+    ])
+    const { vulns } = await json<{ vulns: { id: string; kernel: string | null; fixable: number }[] }>('/vulns')
+    // one of its two minions says nothing about kernels, so the list doesn't either
+    expect(vulns.find((v) => v.id === host.fixedKernel)).toMatchObject({ kernel: null, fixable: 2 })
   })
 
   it('counts the distinct CVEs and the findings, in the whole report and on each minion', async () => {
@@ -637,27 +1098,27 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     }
     let visible: Set<string> | null = null
     const osv = fakeOsv({ ...host.affects, 'openssl@3.2.2-6.el9': ['ALSA-2026:1001'], 'glibc@2.34-168.el9': ['ALSA-2026:1002'] }, records)
-    const get = await scanned({ 'web-01': host.inventory, 'web-02': host.inventory, 'alma-01': alma }, osv, async () => visible)
+    const get = await scanned({ 'web-01': host.inventory, 'web-02': host.inventory, 'alma-01': alma }, osv, { visibleTo: async () => visible })
     type Counted = { minion: string; cves: number; findings: number }
     const report = async (query = '') => (await (await get(`/vulns${query}`)).json()) as { totals: object; minions: Counted[] }
     const rows = (list: Counted[]) => list.map((m) => [m.minion, m.cves, m.findings])
     const exported = async () => (await (await get('/vulns/export')).text()).trim().split('\r\n').length - 1
 
-    // two kernel versions: 60 CVEs, 48 of them in both, and the one in openssl
+    // two kernel versions: 61 CVEs, 48 of them in both, and the one in openssl
     const perMinion = [
       ['alma-01', 3, 2],
-      ['web-01', 61, 109],
-      ['web-02', 61, 109],
+      ['web-01', 62, 110],
+      ['web-02', 62, 110],
     ]
     const all = await report()
-    expect(all.totals).toEqual({ cves: 61 + 2, findings: 109 + 109 + 2 })
+    expect(all.totals).toEqual({ cves: 62 + 2, findings: 110 + 110 + 2 })
     expect(rows(all.minions)).toEqual(perMinion)
     // a finding is a row of the export
-    expect(await exported()).toBe(220)
+    expect(await exported()).toBe(222)
     expect(rows((await report('?only=minions')).minions)).toEqual(perMinion)
     const one = (await (await get('/vulns/minions/web-01')).json()) as { minion: Counted; findings: unknown[] }
-    expect(rows([one.minion])).toEqual([['web-01', 61, 109]])
-    expect(one.findings).toHaveLength(109)
+    expect(rows([one.minion])).toEqual([['web-01', 62, 110]])
+    expect(one.findings).toHaveLength(110)
 
     // someone who sees only some minions gets the numbers of those
     visible = new Set(['alma-01'])
@@ -702,12 +1163,12 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     const all = await get('/vulns')
     expect(all.status).toBe(200)
     expect(all.body.vulns).toEqual([
-      { id: 'DEBIAN-CVE-2024-1', cves: ['CVE-2024-1'], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], minions: 1, fixable: 1, dueAt: null, overdue: 0 },
-      { id: 'DEBIAN-CVE-2024-2', cves: ['CVE-2024-2'], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], minions: 2, fixable: 0, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-1', cves: ['CVE-2024-1'], severity: 'critical', score: 9.8, summary: 'Bad thing', packages: ['openssl'], kernel: null, minions: 1, fixable: 1, dueAt: null, overdue: 0 },
+      { id: 'DEBIAN-CVE-2024-2', cves: ['CVE-2024-2'], severity: 'low', score: null, summary: 'Unfixed thing', packages: ['bash'], kernel: null, minions: 2, fixable: 0, dueAt: null, overdue: 0 },
     ])
     expect((all.body.minions as { minion: string; counts: object }[]).map((m) => [m.minion, m.counts])).toEqual([
-      ['db', { critical: 0, high: 0, medium: 0, low: 1, unknown: 0, fixable: 0 }],
-      ['web', { critical: 1, high: 0, medium: 0, low: 1, unknown: 0, fixable: 1 }],
+      ['db', { critical: 0, high: 0, medium: 0, low: 1, unknown: 0, fixable: 0, inactive: 0 }],
+      ['web', { critical: 1, high: 0, medium: 0, low: 1, unknown: 0, fixable: 1, inactive: 0 }],
     ])
     expect(all.body.totals).toEqual({ cves: 2, findings: 3 })
     expect((await get('/vulns?only=minions&wait=0')).body.vulns).toEqual([])
@@ -753,8 +1214,8 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     expect(csv.headers.get('content-type')).toBe('text/csv; charset=utf-8')
     expect(csv.headers.get('content-disposition')).toMatch(/^attachment; filename="vulnerabilities-\d{4}-\d{2}-\d{2}\.csv"$/)
     expect((await csv.text()).split('\r\n')).toEqual([
-      'minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,fix_due,summary,inventory_at',
-      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,CVE-2024-1,critical,9.8,3.0.15-1~deb12u1,,Bad thing,${at.toISOString()}`,
+      'minion,os,package,installed_packages,installed_version,vulnerability,cves,severity,cvss,fixed_in,fix_due,summary,inventory_at,kernel',
+      `web,debian 12,openssl,libssl3,3.0.11-1~deb12u2,DEBIAN-CVE-2024-1,CVE-2024-1,critical,9.8,3.0.15-1~deb12u1,,Bad thing,${at.toISOString()},`,
       '',
     ])
     const everything = await (await app.request('/api/vulns/export', { headers: { 'x-user': 'ann:viewer' } })).text()
@@ -800,7 +1261,7 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
     // what a scheduled scan reports
     const { report } = await svc.get()
     const summary = vulnScanSummary(report!, '1', 3)
-    expect(summary).toEqual({ scanned: 2, notCovered: 0, affected: 1, critical: 1, high: 0, fixable: 1, noreturn: 1 })
+    expect(summary).toEqual({ scanned: 2, notCovered: 0, affected: 1, critical: 1, high: 0, fixable: 1, inactive: 0, noreturn: 1 })
     expect(vulnMessage('nightly', '*', summary, null)).toMatchObject({ title: 'Vulnerabilities "nightly": 1 critical on 1 minion, 1 with a fix', severity: 'error', lines: ['Target: *', '1 minion did not return'] })
     expect(vulnMessage('nightly', '*', { ...summary, critical: 0, affected: 0, fixable: 0 }, null).title).toBe('Vulnerabilities "nightly": nothing critical or high on 2 minions')
   })

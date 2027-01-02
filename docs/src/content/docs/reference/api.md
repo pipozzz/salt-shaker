@@ -44,6 +44,8 @@ curl -s "https://salt.example.com/api/vulns?wait=0" -H "Authorization: Bearer $S
 curl -s "https://salt.example.com/api/vulns/export?severity=critical,high&fix=1" -H "Authorization: Bearer $SALT_SHAKER_TOKEN" -o vulns.csv
 ```
 
+The export has a row per minion and package. `fix=1` keeps the rows with a fixed version and `fix=0` those without one on that minion; leave it out for both.
+
 ## Endpoints
 
 | Endpoint | What it does |

@@ -122,25 +122,133 @@ describe('vulnInfo', () => {
   })
 })
 
+describe('severityCounts', () => {
+  it('counts a vulnerability once, with a fix when any of the packages it is in has one', () => {
+    const vuln = { id: 'CVE-1', summary: '', cves: [], severity: 'high' as const, score: null, fixed: {} }
+    const inPackage = (name: string, fixed: string | null) => ({ vuln, package: name, version: '1', binaries: [name], fixed })
+    expect(severityCounts([inPackage('binutils', null), inPackage('gdb', '2')])).toMatchObject({ high: 1, fixable: 1 })
+    expect(severityCounts([inPackage('gdb', '2'), inPackage('binutils', null)])).toMatchObject({ high: 1, fixable: 1 })
+  })
+})
+
 const NOW = Date.UTC(2026, 10, 1, 11)
 
-/** A fake OSV.dev: which vulnerabilities affect which `name@version`, and the records. */
-function fakeOsv(affects: Record<string, string[]>, records: Record<string, object>) {
+/**
+ * A fake OSV.dev: which vulnerabilities affect which `name@version`, and the records. The packages in
+ * `pages` are answered a page at a time; the token for page 1 of `linux@7.0` is `linux@7.0#1`.
+ */
+function fakeOsv(affects: Record<string, string[]>, records: Record<string, object>, pages: Record<string, string[][]> = {}) {
   const calls = { batch: 0, packages: 0, vulns: [] as string[] }
+  /** each request's path, and for a batch what it asked: `name@version`, or the page token */
+  const requests: { path: string; asked?: string[] }[] = []
   const fetchFn = async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/v1/querybatch')) {
+    const path = new URL(url).pathname
+    if (path === '/v1/querybatch') {
       calls.batch++
-      const { queries } = JSON.parse(String(init!.body)) as { queries: { package: { name: string }; version: string }[] }
+      const { queries } = JSON.parse(String(init!.body)) as { queries: { package: { name: string }; version: string; page_token?: string }[] }
       calls.packages += queries.length
-      const results = queries.map((q) => ({ vulns: (affects[`${q.package.name}@${q.version}`] ?? []).map((id) => ({ id, modified: '2026-01-01T00:00:00Z' })) }))
-      return Response.json({ results: results.map((r) => (r.vulns.length ? r : {})) })
+      const asked = queries.map((q) => ({ key: `${q.package.name}@${q.version}`, token: q.page_token }))
+      requests.push({ path, asked: asked.map((a) => a.token ?? a.key) })
+      // a token only goes with the query it was given for
+      if (asked.some((a) => a.token && !a.token.startsWith(`${a.key}#`))) return new Response('Invalid page token', { status: 400 })
+      const results = asked.map(({ key, token }) => {
+        const all = pages[key] ?? [affects[key] ?? []]
+        const page = Number(token?.split('#')[1] ?? 0)
+        const vulns = all[page].map((id) => ({ id, modified: '2026-01-01T00:00:00Z' }))
+        return { ...(vulns.length ? { vulns } : {}), ...(page + 1 < all.length ? { next_page_token: `${key}#${page + 1}` } : {}) }
+      })
+      return Response.json({ results })
     }
+    requests.push({ path })
     const id = decodeURIComponent(url.split('/v1/vulns/')[1])
     calls.vulns.push(id)
     return records[id] ? Response.json(records[id]) : new Response('not found', { status: 404 })
   }
-  return { client: new OsvClient('https://osv.test', fetchFn), calls, fetchFn }
+  return { client: new OsvClient('https://osv.test', fetchFn), calls, requests, fetchFn }
 }
+
+/**
+ * A fully updated Ubuntu 26.04 host: an older kernel is still installed next to the current one, most
+ * of its CVEs are in both and none has a fix yet, and openssl is the one package to upgrade.
+ * `affects` and `records` go to fakeOsv().
+ */
+function patchedUbuntu() {
+  const ratings = ['critical', 'high', 'medium', 'medium', 'low', 'negligible']
+  const kernel = Array.from({ length: 60 }, (_, i) => ({ id: `UBUNTU-CVE-2026-${40001 + i}`, rating: ratings[i % ratings.length] }))
+  const openssl = 'UBUNTU-CVE-2026-50001'
+  const record = (id: string, rating: string, details: string, affected: [ecosystem: string, name: string, fixed?: string][]) => ({
+    id,
+    upstream: [id.replace('UBUNTU-', '')],
+    details,
+    severity: [{ type: 'Ubuntu', score: rating }],
+    affected: affected.map(([ecosystem, name, fixed]) => ({ package: { name, ecosystem }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, ...(fixed ? [{ fixed }] : [])] }] })),
+  })
+  const ids = kernel.map((k) => k.id)
+  return {
+    inventory: inventory(
+      'ubuntu\t26.04\t26.04 LTS (Resolute Raccoon)',
+      'linux\t7.0.0-48.48\tlinux-modules-7.0.0-48-generic',
+      'linux\t7.0.0-48.48\tlinux-headers-7.0.0-48-generic',
+      'linux\t7.0.0-56.56\tlinux-modules-7.0.0-56-generic',
+      'linux\t7.0.0-56.56\tlinux-headers-7.0.0-56-generic',
+      'linux\t7.0.0-56.56\tlinux-libc-dev',
+      'openssl\t3.5.5-1ubuntu3\tlibssl3t64',
+      'bash\t5.3-2ubuntu1\tbash',
+    ),
+    /** the kernel CVEs without a fix: all of them in -48, the first 48 in -56 too */
+    unfixed: ids,
+    /** the one with a fix on 26.04, and none on 24.04 */
+    fixable: openssl,
+    affects: { 'linux@7.0.0-48.48': ids, 'linux@7.0.0-56.56': ids.slice(0, 48), 'openssl@3.5.5-1ubuntu3': [openssl] } as Record<string, string[]>,
+    records: Object.fromEntries(
+      [
+        ...kernel.map((k) => record(k.id, k.rating, 'A flaw in the kernel', [['Ubuntu:26.04:LTS', 'linux']])),
+        record(openssl, 'high', 'A flaw in openssl', [['Ubuntu:26.04:LTS', 'openssl', '3.5.5-1ubuntu3.1'], ['Ubuntu:24.04:LTS', 'openssl']]),
+      ].map((r) => [r.id, r]),
+    ),
+  }
+}
+
+describe('OsvClient', () => {
+  const ask = (...keys: string[]) => keys.map((k) => ({ ecosystem: 'Ubuntu:26.04:LTS', name: k.split('@')[0], version: k.split('@')[1] }))
+  const ids = (answers: { id: string }[][]) => answers.map((refs) => refs.map((r) => r.id))
+
+  it('reads every page of a package from the batch endpoint, never from /v1/query', async () => {
+    const osv = fakeOsv({}, {}, { 'linux@7.0': [['U-1', 'U-2'], ['U-3', 'U-4'], ['U-5']] })
+    expect(await osv.client.query(ask('linux@7.0'))).toEqual([['U-1', 'U-2', 'U-3', 'U-4', 'U-5'].map((id) => ({ id, modified: '2026-01-01T00:00:00Z' }))])
+    expect(osv.requests).toEqual([
+      { path: '/v1/querybatch', asked: ['linux@7.0'] },
+      { path: '/v1/querybatch', asked: ['linux@7.0#1'] },
+      { path: '/v1/querybatch', asked: ['linux@7.0#2'] },
+    ])
+  })
+
+  it('asks again only for the packages with more pages, and answers in the order asked', async () => {
+    const osv = fakeOsv({ 'zlib@1.3': ['Z-1'] }, {}, { 'linux@7.0': [['U-1'], ['U-2']], 'linux@6.8': [['V-1'], ['V-2'], ['V-3']] })
+    expect(ids(await osv.client.query(ask('linux@7.0', 'zlib@1.3', 'linux@6.8', 'bash@5.2')))).toEqual([['U-1', 'U-2'], ['Z-1'], ['V-1', 'V-2', 'V-3'], []])
+    expect(osv.requests.map((r) => r.asked)).toEqual([['linux@7.0', 'zlib@1.3', 'linux@6.8', 'bash@5.2'], ['linux@7.0#1', 'linux@6.8#1'], ['linux@6.8#2']])
+  })
+
+  it('goes on after a page that has a token but no vulnerabilities', async () => {
+    const osv = fakeOsv({}, {}, { 'linux@7.0': [[], ['U-1'], [], ['U-2']] })
+    expect(ids(await osv.client.query(ask('linux@7.0')))).toEqual([['U-1', 'U-2']])
+    expect(osv.requests.every((r) => r.path === '/v1/querybatch')).toBe(true)
+  })
+
+  it('keeps the order when there are more packages than fit one request', async () => {
+    const osv = fakeOsv({ 'p999@1': ['P-999'] }, {}, { 'p0@1': [['P-0a'], ['P-0b']], 'p1000@1': [['P-1000a'], ['P-1000b']] })
+    const answers = ids(await osv.client.query(ask(...Array.from({ length: 1001 }, (_, i) => `p${i}@1`))))
+    expect(answers).toHaveLength(1001)
+    expect([answers[0], answers[1], answers[999], answers[1000]]).toEqual([['P-0a', 'P-0b'], [], ['P-999'], ['P-1000a', 'P-1000b']])
+    expect(osv.requests.map((r) => r.asked!.length)).toEqual([1000, 1, 1, 1])
+  })
+
+  it('fails when an answer is missing, on the first page or a later one, rather than taking it for no vulnerabilities', async () => {
+    const answering = (...bodies: object[]) => new OsvClient('https://osv.test', async () => Response.json(bodies.shift()))
+    await expect(answering({ results: [{}] }).query(ask('linux@7.0', 'bash@5.2'))).rejects.toThrow('OSV.dev answered for 1 of 2 packages')
+    await expect(answering({ results: [{ vulns: [{ id: 'U-1', modified: '' }], next_page_token: 't' }] }, { results: [] }).query(ask('linux@7.0'))).rejects.toThrow('OSV.dev answered for 0 of 1 packages')
+  })
+})
 
 describe.each(testDialects)('VulnService (%s)', (dialect) => {
   let close: (() => Promise<unknown>) | null = null
@@ -424,6 +532,55 @@ describe.each(testDialects)('vulnerability API (%s)', (dialect) => {
   afterEach(async () => {
     await close?.()
     close = null
+  })
+
+  /** The API after one scan that returned these inventories by minion, asked as a viewer. */
+  async function scanned(inventories: Record<string, string>, osv: ReturnType<typeof fakeOsv>) {
+    const opened = await openTestDatabase(dialect)
+    close = opened.close
+    const { db, schema } = opened
+    const at = new Date(NOW - 3600_000)
+    await db.insert(schema.job).values({ jid: '1', fun: 'cmd.run', args: JSON.stringify([INVENTORY_SCRIPT, { __kwarg__: true, ...INVENTORY_KWARG }]), target: '*', targetType: 'glob', minions: '[]', startedAt: at })
+    await db.insert(schema.jobReturn).values(Object.entries(inventories).map(([minion, ret]) => ({ jid: '1', minion, ret: JSON.stringify(ret), retcode: 0, success: true, returnedAt: at })))
+    const app = new Hono<Env>()
+    app.use('*', async (c, next) => {
+      c.set('user', { id: 'ann', name: 'ann', username: 'ann', role: 'viewer' })
+      await next()
+    })
+    app.route('/api', vulnRoutes({ vulns: new VulnService(db, schema, osv.client, { now: () => NOW }) }))
+    return (path: string) => app.request(`/api${path}`)
+  }
+
+  it('tells what a fully updated Ubuntu host can fix now from what has no fix yet, in the report and the export', async () => {
+    const host = patchedUbuntu()
+    // the same openssl vulnerability on an older release, which has no fix for it yet
+    const old = inventory('ubuntu\t24.04\t24.04.3 LTS (Noble Numbat)', 'openssl\t3.0.13-0ubuntu3.6\tlibssl3t64')
+    const get = await scanned({ 'web-01': host.inventory, 'old-01': old }, fakeOsv({ ...host.affects, 'openssl@3.0.13-0ubuntu3.6': [host.fixable] }, host.records))
+
+    const { vulns, minions } = (await (await get('/vulns')).json()) as { vulns: { id: string; severity: string; packages: string[]; minions: number; fixable: number }[]; minions: { minion: string; counts: object }[] }
+    // a fix on one of its two minions is a fix
+    expect(vulns.filter((v) => v.fixable > 0)).toMatchObject([{ id: host.fixable, severity: 'high', packages: ['openssl'], minions: 2, fixable: 1 }])
+    const unfixed = vulns.filter((v) => v.fixable === 0)
+    expect(unfixed.map((v) => v.id).sort()).toEqual(host.unfixed)
+    expect(unfixed.filter((v) => v.severity === 'critical')).toHaveLength(10)
+    expect(unfixed.filter((v) => v.severity === 'high')).toHaveLength(10)
+    // two kernel versions, each vulnerability counted once
+    expect(minions.map((m) => [m.minion, m.counts])).toEqual([
+      ['old-01', { critical: 0, high: 1, medium: 0, low: 0, unknown: 0, fixable: 0 }],
+      ['web-01', { critical: 10, high: 11, medium: 20, low: 20, unknown: 0, fixable: 1 }],
+    ])
+
+    // the export has a row per minion and installed version, so there it's whether that minion has a fix
+    const rows = async (query: string) => (await (await get(`/vulns/export${query}`)).text()).trim().split('\r\n').slice(1).map((l) => l.split(','))
+    const installed = (list: string[][]) => [...new Set(list.map(([minion, , pkg, , version]) => `${minion} ${pkg} ${version}`))]
+    const [fix, noFix, all] = [await rows('?fix=1'), await rows('?fix=0'), await rows('')]
+    expect(fix.map((r) => [r[0], r[2], r[5], r[9]])).toEqual([['web-01', 'openssl', host.fixable, '3.5.5-1ubuntu3.1']])
+    expect(installed(noFix).sort()).toEqual(['old-01 openssl 3.0.13-0ubuntu3.6', 'web-01 linux 7.0.0-48.48', 'web-01 linux 7.0.0-56.56'])
+    expect(noFix.every((r) => r[9] === '')).toBe(true)
+    expect([fix.length, noFix.length, all.length]).toEqual([1, 1 + 60 + 48, 110])
+    // with the other filters, and anything but 0 and 1 is no filter
+    expect(await rows('?fix=0&severity=high&q=openssl')).toHaveLength(1)
+    expect(await rows('?fix=no')).toHaveLength(110)
   })
 
   it('reports per minion and per vulnerability, to signed-in users with a role', async () => {

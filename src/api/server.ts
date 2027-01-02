@@ -1072,11 +1072,11 @@ export const vulns = {
   /** per-minion counts only, without waiting for a report that's being built */
   minions: () => request<VulnStatus & { minions: VulnMinion[] }>('/api/vulns?only=minions&wait=0'),
   minion: (id: string) => request<VulnStatus & { minion: VulnMinion; findings: VulnFinding[] }>(`/api/vulns/minions/${encodeURIComponent(id)}`),
-  /** CSV of every finding matching the page's filters */
-  exportUrl: (f: { severity?: string; fix?: boolean; due?: string; q?: string }) => {
+  /** CSV of every finding matching the page's filters; fix is 1 (has a fixed version) or 0 (has none) */
+  exportUrl: (f: { severity?: string; fix?: '1' | '0'; due?: string; q?: string }) => {
     const p = new URLSearchParams()
     if (f.severity) p.set('severity', f.severity)
-    if (f.fix) p.set('fix', '1')
+    if (f.fix) p.set('fix', f.fix)
     if (f.due) p.set('due', f.due)
     if (f.q) p.set('q', f.q)
     const qs = p.toString()

@@ -83,12 +83,33 @@ describe('overview', () => {
       },
       updates: { 'web-01': { packages: 3, jid: '3', checkedAt: ago(5) }, 'db-01': { packages: 0, jid: '3', checkedAt: ago(5) } },
     })
-    expect(o.vulns).toEqual({ critical: 1, high: 1, fixable: 2, affected: 1, scanned: 2, overdue: 0 })
+    expect(o.vulns).toEqual({ critical: 1, high: 1, unfixed: 0, affected: 1, scanned: 2, overdue: 0 })
     expect(o.patches).toEqual({ scanned: 2, needing: 1, packages: 3, checkedAt: ago(5) })
     expect(o.attention.map((a) => [a.id, a.level, a.detail])).toEqual([
       ['vulns', 'critical', 'CVE-1 in openssl on 2 minions, and 1 more'],
       ['acceptances', 'info', 'CVE-9'],
     ])
+  })
+
+  it('counts the critical and high vulnerabilities with a fix, and those without one apart', () => {
+    const minion = { minion: 'web-01', jid: '2', scannedAt: ago(3), os: 'ubuntu 26.04', ecosystem: 'Ubuntu:26.04:LTS', packages: 700, error: null, counts: counts({ critical: 2, high: 4, medium: 1, low: 1, fixable: 4 }), overdue: 0, dueSoon: 0 }
+    const vulns = [
+      vuln('CVE-1', 'critical', 0, ['linux']),
+      vuln('CVE-2', 'critical', 1),
+      // a fix on some of its minions counts as a fix
+      { ...vuln('CVE-3', 'high', 1, ['nginx']), minions: 3 },
+      vuln('CVE-4', 'high', 1, ['sudo']),
+      vuln('CVE-5', 'high', 0, ['linux']),
+      vuln('CVE-6', 'high', 0, ['linux']),
+      // neither critical nor high
+      vuln('CVE-7', 'medium', 1, ['curl']),
+      vuln('CVE-8', 'low', 0, ['tar']),
+    ]
+    expect(overview({ ...base, vulns: { minions: [minion], vulns, accepted: [] } }).vulns).toMatchObject({ critical: 1, high: 2, unfixed: 3 })
+    // nothing to fix: all of it waits for the distribution
+    const waiting = overview({ ...base, vulns: { minions: [minion], vulns: [vulns[0], vulns[4]], accepted: [] } })
+    expect(waiting.vulns).toMatchObject({ critical: 0, high: 0, unfixed: 2 })
+    expect(waiting.attention).toEqual([])
   })
 
   it('says which vulnerabilities are past their fix deadline, and which are due soon', () => {

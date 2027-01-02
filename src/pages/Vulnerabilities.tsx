@@ -33,6 +33,9 @@ const SOON_MS = 3 * DAY
 const DUES = ['overdue', 'soon'] as const
 const dueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && Date.parse(at) - Date.now() <= SOON_MS
 const matchesDue = (due: (typeof DUES)[number] | null, at: string | null, overdue: boolean) => !due || (due === 'overdue' ? overdue : !overdue && dueSoon(at))
+/** the fix filter as it is in the address: 1 with a fix available, 0 without one */
+const FIXES = ['1', '0'] as const
+type Fix = (typeof FIXES)[number]
 
 /** Milliseconds until a fix deadline, negative once it's past. */
 const untilDue = (at: string) => Date.parse(at) - Date.now()
@@ -109,11 +112,11 @@ function upgradeUrl(minions: string[], pkgs: string[]) {
 }
 
 /** The demo has no server to build the CSV, so it's made here, with the same filters. */
-function exportDemo(f: { severity?: string; fix: boolean; due?: (typeof DUES)[number]; q?: string }) {
+function exportDemo(f: { severity?: string; fix?: Fix; due?: (typeof DUES)[number]; q?: string }) {
   const q = (f.q ?? '').toLowerCase()
   const rows = demoVulns
     .findings()
-    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || r.fixed) && (!f.due || (!!r.dueAt && matchesDue(f.due, String(r.dueAt), Date.parse(String(r.dueAt)) <= Date.now()))) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
+    .filter((r) => (!f.severity || r.severity === f.severity) && (!f.fix || !!r.fixed === (f.fix === '1')) && (!f.due || (!!r.dueAt && matchesDue(f.due, String(r.dueAt), Date.parse(String(r.dueAt)) <= Date.now()))) && (!q || [r.minion, r.package, r.id, r.summary].some((x) => x.toLowerCase().includes(q))))
   download(`vulnerabilities-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv', findingsCsv(rows))
 }
 
@@ -202,7 +205,7 @@ export function VulnerabilitiesPage() {
   const VIEWS = ['minions', 'accepted', 'packages'] as const
   const view = VIEWS.find((v) => v === params.get('view')) ?? 'vulns'
   const filter = FILTERS.find((f) => f === params.get('severity')) ?? 'all'
-  const fixOnly = params.get('fix') === '1'
+  const fix = FIXES.find((f) => f === params.get('fix')) ?? null
   const due = DUES.find((d) => d === params.get('due')) ?? null
   const query = params.get('q') ?? ''
   const update = (changes: Record<string, string | null>) =>
@@ -246,30 +249,34 @@ export function VulnerabilitiesPage() {
   const list = (data?.vulns ?? []).filter(
     (v) =>
       (filter === 'all' || v.severity === filter) &&
-      (!fixOnly || v.fixable > 0) &&
+      (!fix || (v.fixable > 0) === (fix === '1')) &&
       matchesDue(due, v.dueAt, v.overdue > 0) &&
       (!q || v.id.toLowerCase().includes(q) || v.cves.some((c) => c.toLowerCase().includes(q)) || v.packages.some((p) => p.toLowerCase().includes(q)) || v.summary.toLowerCase().includes(q)),
   )
   const minions = (data?.minions ?? [])
     .filter((m) => !q || m.minion.toLowerCase().includes(q) || (m.os ?? '').includes(q))
     .filter((m) => filter === 'all' || m.counts[filter] > 0)
-    .filter((m) => !fixOnly || m.counts.fixable > 0)
+    // a minion can have both: some vulnerabilities with a fix, some without
+    .filter((m) => !fix || (fix === '1' ? m.counts.fixable > 0 : known(m.counts) > m.counts.fixable))
     .filter((m) => !due || (due === 'overdue' ? m.overdue > 0 : m.dueSoon > 0))
     .sort((a, b) => worst(b.counts) - worst(a.counts) || a.minion.localeCompare(b.minion))
   const acceptedList = (data?.accepted ?? []).filter((a) => !q || a.id.toLowerCase().includes(q) || a.note.toLowerCase().includes(q) || a.packages.some((p) => p.toLowerCase().includes(q)))
   const changed = () => setReloads((n) => n + 1)
   const soon = (data?.accepted ?? []).filter((a) => a.expiresAt && expiresSoon(a.expiresAt)).length
-  const filterKey = `${view}|${filter}|${fixOnly}|${due}|${q}`
+  const filterKey = `${view}|${filter}|${fix}|${due}|${q}`
   const [paging, setPaging] = useState({ key: '', count: PAGE })
   const count = paging.key === filterKey ? paging.count : PAGE
 
   const all = data?.vulns ?? []
+  // a vulnerability with a fix on only some of its minions counts as one with a fix
+  const withFix = bySeverity(all.filter((v) => v.fixable > 0))
+  const withoutFix = bySeverity(all.filter((v) => v.fixable === 0))
   const scanned = data?.minions.filter((m) => !m.error) ?? []
-  const affected = scanned.filter((m) => LEVELS.some((l) => m.counts[l] > 0)).length
+  const affected = scanned.filter((m) => known(m.counts) > 0).length
   const lastScan = data?.minions.reduce<string | null>((a, m) => (!a || m.scannedAt > a ? m.scannedAt : a), null)
   // the export has the filters of the page
-  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fixOnly, due: due ?? undefined, q: query || undefined }
-  const filtered = filter !== 'all' || fixOnly || !!due || !!query
+  const exportFilter = { severity: filter === 'all' ? undefined : filter, fix: fix ?? undefined, due: due ?? undefined, q: query || undefined }
+  const filtered = filter !== 'all' || !!fix || !!due || !!query
   // fix deadlines, when the server sets them (FIX_DEADLINE_DAYS)
   const deadlines = LEVELS.flatMap((l) => (data?.deadlines?.[l] != null ? [[l, data.deadlines[l]] as const] : []))
   const overdueCount = all.filter((v) => v.overdue > 0).length
@@ -383,10 +390,10 @@ export function VulnerabilitiesPage() {
 
       {data && data.minions.length > 0 && (
         <>
-          <div className={clsx('mb-6 grid grid-cols-2 gap-3', deadlines.length ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
-            <Stat label="Critical" value={all.filter((v) => v.severity === 'critical').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'critical') ? 'red' : 'zinc'} />
-            <Stat label="High" value={all.filter((v) => v.severity === 'high').length} icon={<ShieldAlert />} tone={all.some((v) => v.severity === 'high') ? 'amber' : 'zinc'} />
-            <Stat label="With a fix available" value={all.filter((v) => v.fixable > 0).length} icon={<Wrench />} tone="accent" hint={`of ${all.length} known`} />
+          <div className={clsx('mb-6 grid grid-cols-2 gap-3', deadlines.length ? 'lg:grid-cols-4' : 'lg:grid-cols-3')}>
+            <Stat label="Fix available" value={withFix.total} icon={<Wrench />} tone={withFix.critical ? 'red' : withFix.high ? 'amber' : 'accent'} hint={`${withFix.critical} critical · ${withFix.high} high`} />
+            {/* grey however severe: there is nothing to upgrade to */}
+            <Stat label="No fix yet" value={withoutFix.total} icon={<ShieldAlert />} tone="zinc" hint={`${withoutFix.critical} critical · ${withoutFix.high} high`} />
             {deadlines.length > 0 && (
               <Stat
                 label="Past fix deadline"
@@ -431,10 +438,11 @@ export function VulnerabilitiesPage() {
               {view !== 'accepted' && view !== 'packages' && (
                 <>
                   <Tabs value={filter} onChange={(f) => update({ severity: f === 'all' ? null : f })} items={FILTERS.map((f) => ({ value: f, label: f === 'all' ? 'All' : SEVERITY[f].label }))} />
-                  <label className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">
-                    <input type="checkbox" checked={fixOnly} onChange={(e) => update({ fix: e.target.checked ? '1' : null })} className="accent-accent-600" />
-                    Fix available
-                  </label>
+                  <Select value={fix ?? ''} onChange={(e) => update({ fix: e.target.value || null })} aria-label="Fix availability" className="sm:w-48">
+                    <option value="">Any fix status</option>
+                    <option value="1">Fix available</option>
+                    <option value="0">No fix yet</option>
+                  </Select>
                   {deadlines.length > 0 && (
                     <Select value={due ?? ''} onChange={(e) => update({ due: e.target.value || null })} aria-label="Fix deadline" className="sm:w-48">
                       <option value="">Any deadline</option>
@@ -510,6 +518,11 @@ export function VulnerabilitiesPage() {
 
 /** An inventory older than a week misses what was installed or upgraded since. */
 const isStale = (at: string) => Date.now() - Date.parse(at) > 7 * 86400_000
+
+/** all of a minion's vulnerabilities, with and without a fix */
+const known = (c: SeverityCounts) => LEVELS.reduce((n, l) => n + c[l], 0)
+
+const bySeverity = (list: VulnSummary[]) => ({ total: list.length, critical: list.filter((v) => v.severity === 'critical').length, high: list.filter((v) => v.severity === 'high').length })
 
 const worst = (c: SeverityCounts) => c.critical * 1e6 + c.high * 1e4 + c.medium * 100 + c.low
 

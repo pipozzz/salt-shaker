@@ -44,6 +44,10 @@ curl -s "https://salt.example.com/api/vulns?wait=0" -H "Authorization: Bearer $S
 curl -s "https://salt.example.com/api/vulns/export?severity=critical,high&fix=1" -H "Authorization: Bearer $SALT_SHAKER_TOKEN" -o vulns.csv
 ```
 
+In the report, `totals` has the number of distinct CVEs (`cves`) and of findings (`findings`), and each entry of `minions` has the same two for that minion. A finding is one vulnerability in one package version on one minion, which is a row of the export without filters. A vulnerability that names no CVE counts as one.
+
+The export has a row per finding. `fix=1` keeps the rows with a fixed version and `fix=0` those without one on that minion; leave it out for both.
+
 ## Endpoints
 
 | Endpoint | What it does |

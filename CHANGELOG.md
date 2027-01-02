@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**Vulnerabilities**
+
+- **What you can fix now, apart from what has no fix yet**: the Vulnerabilities page starts with **Fix available** and **No fix yet**, each with its critical and high counts, in place of **Critical**, **High** and **With a fix available**. The two add up to every vulnerability found; one with a fix on only some of its minions counts as **Fix available**. The **Fix available** checkbox is now a choice that also has **No fix yet**, for the list and the CSV export (`fix=0`). Old links with `fix=1` keep working. See [Reading the results](https://pipozzz.github.io/salt-shaker/guide/vulnerabilities/#reading-the-results).
+- **How many CVEs, and how many findings**: the Vulnerabilities page says above the list how many distinct CVEs there are in how many package findings, for example *2,964 CVEs in 5,668 package findings*, and so does each minion's list. A finding is one vulnerability in one package version on one minion, a row in the CSV export, so a second installed kernel adds many findings but few CVEs. `GET /api/vulns` has both numbers, in `totals` and for each minion.
+- When a record names no CVE, its CVE is read from its id, such as `UBUNTU-CVE-2024-2511`, so the export's `cves` column has it, and a CVE that several distributions list counts once.
+- With two versions of a package installed on a minion, such as two kernels, the lists of its findings no longer risk repeated or missing rows.
+- The Overview's **Critical & high vulns** is now **Critical & high to fix**: it counts the ones with a fix and takes its colour from them, with how many have none below. It's grey, not green, while some are left without a fix.
+- A minion's count of vulnerabilities with a fix no longer misses one that is in several packages and fixed in only some of them.
+- **Less to download for packages with thousands of matches**: when one package matches thousands of vulnerabilities, as an Ubuntu kernel does, the server now gets the whole list from OSV.dev as ids. Before, everything after the first 1,000 came as full records, about 77 MB for every 150, each time the package was checked. The list for Ubuntu's `linux` 7.0.0-48.48 (2,964 matches) is now three requests and 217 KB. The details of each vulnerability are still downloaded the first time it turns up, then cached.
+
+**Upgrading**
+
+- No database migrations.
+- For packages with more than 1,000 matches, the details of some vulnerabilities are downloaded once more after upgrading.
+
 ## 1.56.0
 
 **Integrity**

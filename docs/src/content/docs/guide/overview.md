@@ -15,7 +15,7 @@ Each one opens the page behind it:
 - **Minions responding**: accepted minions that answered the last `manage.status`, how many didn't, and new keys waiting for approval. It fills in once the slow minions have answered.
 - **Drifted or failing**: minions whose latest [compliance check](/salt-shaker/guide/compliance/) found drift or an error, and when that was.
 - **Minions to patch**: minions with pending upgrades from their latest [patch scan](/salt-shaker/guide/patches/).
-- **Critical & high vulnerabilities**: from the [vulnerability report](/salt-shaker/guide/vulnerabilities/), with how many have a fix. Accepted risks are left out.
+- **Critical & high to fix**: the critical and high vulnerabilities in the [vulnerability report](/salt-shaker/guide/vulnerabilities/) that have a fix, also when only some of their minions do. Below it: how many have none yet, how many of any severity are past their fix deadline, and how many minions have any vulnerability at all. It's red when a critical one can be fixed, amber for a high one, grey when the ones left have no fix and green when there are none. Accepted risks are left out.
 - **Failed jobs, last day**: jobs that failed on at least one minion.
 
 ## Needs attention

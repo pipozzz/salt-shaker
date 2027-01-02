@@ -972,7 +972,13 @@ export interface VulnStatus {
   deadlines: Partial<Record<Severity, number>>
 }
 
-export interface VulnMinion {
+/** Distinct CVEs, and findings: one vulnerability in one package version on one minion, a row of the CSV export. */
+export interface FindingTotals {
+  cves: number
+  findings: number
+}
+
+export interface VulnMinion extends FindingTotals {
   minion: string
   jid: string
   scannedAt: string
@@ -1068,15 +1074,15 @@ export type VulnDay = Record<Severity, number> & { day: string; fixable: number;
 
 export const vulns = {
   // no waiting: the server sends the report it has; while it builds the next one the page asks again
-  report: () => request<VulnStatus & { minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
+  report: () => request<VulnStatus & { totals: FindingTotals; minions: VulnMinion[]; vulns: VulnSummary[]; accepted: VulnAccepted[] }>('/api/vulns?wait=0'),
   /** per-minion counts only, without waiting for a report that's being built */
   minions: () => request<VulnStatus & { minions: VulnMinion[] }>('/api/vulns?only=minions&wait=0'),
   minion: (id: string) => request<VulnStatus & { minion: VulnMinion; findings: VulnFinding[] }>(`/api/vulns/minions/${encodeURIComponent(id)}`),
-  /** CSV of every finding matching the page's filters */
-  exportUrl: (f: { severity?: string; fix?: boolean; due?: string; q?: string }) => {
+  /** CSV of every finding matching the page's filters; fix is 1 (has a fixed version) or 0 (has none) */
+  exportUrl: (f: { severity?: string; fix?: '1' | '0'; due?: string; q?: string }) => {
     const p = new URLSearchParams()
     if (f.severity) p.set('severity', f.severity)
-    if (f.fix) p.set('fix', '1')
+    if (f.fix) p.set('fix', f.fix)
     if (f.due) p.set('due', f.due)
     if (f.q) p.set('q', f.q)
     const qs = p.toString()

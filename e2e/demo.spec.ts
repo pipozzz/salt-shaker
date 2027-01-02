@@ -13,7 +13,9 @@ test('the overview shows how the fleet is doing and what needs attention', async
   const tile = (label: string) => page.getByRole('link', { name: new RegExp(label) })
   await expect(tile('Minions responding')).toContainText('5/6')
   await expect(tile('Drifted or failing')).toContainText('3')
-  await expect(tile('Critical & high vulns')).toContainText('6 with a fix')
+  // what can be fixed leads, the rest is in the hint
+  await expect(tile('Critical & high to fix').getByText('3', { exact: true })).toBeVisible()
+  await expect(tile('Critical & high to fix')).toContainText('1 without a fix')
   await expect(tile('Failed jobs, last day')).toBeVisible()
 
   // worst first, each pointing where it gets fixed
@@ -254,16 +256,16 @@ test('vulnerabilities are listed by severity and a fix opens Run with the upgrad
     'mon-01,rocky 9.4,sudo',
     'web-01,ubuntu 24.04,nginx',
     'web-01,ubuntu 24.04,sudo',
+    'web-01,ubuntu 24.04,linux',
     'web-02,ubuntu 24.04,nginx',
     'web-02,ubuntu 24.04,sudo',
+    'web-02,ubuntu 24.04,linux',
     'worker-01,ubuntu 22.04,sudo',
   ])
 
   await page.getByRole('button', { name: 'All', exact: true }).click()
-  // the filter lives in the URL, so the box is checked once the address changes
-  await page.getByLabel('Fix available').click()
+  await page.getByLabel('Fix availability').selectOption('Fix available')
   await expect(page).toHaveURL(/fix=1/)
-  await expect(page.getByLabel('Fix available')).toBeChecked()
   await expect(page.getByRole('row', { name: /DEMO-2025-0912/ })).toBeHidden()
   await page.getByRole('button', { name: 'Show minions with DEMO-2026-0144' }).click()
   // web-02 already has the fixed nginx, so only web-01 gets the upgrade
@@ -274,11 +276,82 @@ test('vulnerabilities are listed by severity and a fix opens Run with the upgrad
   await expect(page.getByLabel('Arguments')).toHaveValue(`pkgs='["nginx","nginx-common"]' only_upgrade=True`)
 })
 
+test('vulnerabilities with a fix are counted, filtered and exported apart from those without one', async ({ page }) => {
+  // a link from before there was a choice still means the ones with a fix
+  await openDemo(page, '/vulnerabilities?fix=1')
+  const fix = page.getByLabel('Fix availability')
+  const rows = page.getByRole('button', { name: /^Show minions with DEMO-/ })
+  const tile = (label: string) => page.getByTitle(label, { exact: true }).locator('xpath=../../..')
+  await expect(fix).toHaveValue('1')
+  await expect(rows).toHaveCount(6)
+  await expect(tile('Fix available').getByText('6', { exact: true })).toBeVisible()
+  await expect(tile('Fix available')).toContainText('1 critical · 2 high')
+
+  // the list has as many without a fix as the count above it; nginx has one on web-01, so it isn't there
+  await openDemo(page, '/vulnerabilities?fix=0')
+  await expect(fix).toHaveValue('0')
+  await expect(rows).toHaveCount(3)
+  await expect(tile('No fix yet').getByText('3', { exact: true })).toBeVisible()
+  await expect(tile('No fix yet')).toContainText('0 critical · 1 high')
+  await expect(page.getByRole('row', { name: /DEMO-2026-0211/ })).toContainText('no fix yet')
+  await expect(page.getByRole('row', { name: /DEMO-2026-0144/ })).toBeHidden()
+
+  // the export is per minion: web-02's nginx has no fix there
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export CSV' }).click()
+  const lines = (await readFile(await (await download).path(), 'utf8')).trim().split('\r\n').slice(1)
+  expect(lines.filter((l) => !l.includes(',tar,')).map((l) => l.split(',').slice(0, 3).join(','))).toEqual(['mon-01,rocky 9.4,grep', 'web-01,ubuntu 24.04,linux', 'web-02,ubuntu 24.04,nginx', 'web-02,ubuntu 24.04,linux', 'worker-01,ubuntu 22.04,curl'])
+
+  // by minion: those with at least one vulnerability without a fix; tar is db-01's and cache-01's only one
+  await page.getByRole('button', { name: 'Show minions with DEMO-2025-0912' }).click()
+  await page.getByRole('button', { name: 'Accept risk…' }).click()
+  await page.getByPlaceholder(/The service isn't exposed/).fill('not used')
+  await page.getByRole('button', { name: 'Accept risk', exact: true }).click()
+  await expect(page.getByRole('button', { name: /minions with DEMO-2025-0912/ })).toHaveCount(0)
+  await page.getByRole('button', { name: 'By minion' }).click()
+  const minions = page.getByRole('button', { name: /^Show vulnerabilities on / })
+  await expect(minions).toHaveCount(4)
+  await expect(page.getByRole('button', { name: /^Show vulnerabilities on (db|cache)-01/ })).toHaveCount(0)
+  await fix.selectOption('Any fix status')
+  await expect(page).not.toHaveURL(/fix=/)
+  await expect(minions).toHaveCount(6)
+})
+
+test('the number of CVEs and findings is above the list, for the whole report and for one minion', async ({ page }) => {
+  const definition = 'A finding is one vulnerability in one package version on one minion, a row in the CSV export.'
+  await openDemo(page, '/vulnerabilities')
+  const whole = page.getByTestId('finding-totals').first()
+  await expect(whole).toHaveText(`In the whole report, whatever the filters: 9 CVEs in 22 package findings, accepted ones left out. ${definition}`)
+
+  // as many as the export has rows, and the filters leave it alone
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export CSV' }).click()
+  expect((await readFile(await (await download).path(), 'utf8')).trim().split('\r\n').slice(1)).toHaveLength(22)
+  await page.getByLabel('Fix availability').selectOption('No fix yet')
+  await expect(page.getByRole('button', { name: /^Show minions with DEMO-/ })).toHaveCount(3)
+  await expect(whole).toContainText('9 CVEs in 22 package findings')
+
+  // without an accepted vulnerability, which was cache-01's only other one
+  await page.getByRole('button', { name: 'Show minions with DEMO-2025-0912' }).click()
+  await page.getByRole('button', { name: 'Accept risk…' }).click()
+  await page.getByPlaceholder(/The service isn't exposed/).fill('not used')
+  await page.getByRole('button', { name: 'Accept risk', exact: true }).click()
+  await expect(whole).toContainText('8 CVEs in 17 package findings')
+  await page.getByLabel('Fix availability').selectOption('Any fix status')
+  await page.getByRole('button', { name: 'By minion' }).click()
+  await page.getByRole('button', { name: 'Show vulnerabilities on cache-01' }).click()
+  await expect(page.getByTestId('finding-totals').last()).toHaveText('On this minion: 1 CVE in 1 package finding, accepted ones left out.')
+
+  // the tab on a minion's own page
+  await openDemo(page, '/minions/mon-01?tab=vulns')
+  await expect(page.getByTestId('finding-totals')).toContainText('On this minion: 3 CVEs in 3 package findings')
+})
+
 test('fix deadlines show what is overdue and what is due soon, on Vulnerabilities and the Overview', async ({ page }) => {
   await openDemo(page, '/')
   // the openssl fix is overdue on the web servers, the sudo one on mon-01
   await expect(page.getByText('2 vulnerabilities past their fix deadline')).toBeVisible()
-  await expect(page.getByRole('link', { name: /Critical & high vulns/ })).toContainText('2 overdue')
+  await expect(page.getByRole('link', { name: /Critical & high to fix/ })).toContainText('2 overdue')
   await page.getByRole('listitem').filter({ hasText: 'past their fix deadline' }).getByRole('link', { name: 'See them' }).click()
   await expect(page).toHaveURL(/\/vulnerabilities\?due=overdue$/)
   await expect(page.getByText('Past fix deadline', { exact: true }).first()).toBeVisible()

@@ -1,6 +1,6 @@
 import type { FindingRow } from '../lib/export'
 import { recordDemoAudit } from './demo-audit'
-import type { InstalledPackage, MinionPackages, PackageSearch, Severity, SeverityCounts, Vuln, VulnAccepted, VulnAcceptance, VulnAffected, VulnDay, VulnFinding, VulnFixes, VulnMinion, VulnStatus, VulnSummary } from './server'
+import type { FindingTotals, InstalledPackage, MinionPackages, PackageSearch, Severity, SeverityCounts, Vuln, VulnAccepted, VulnAcceptance, VulnAffected, VulnDay, VulnFinding, VulnFixes, VulnMinion, VulnStatus, VulnSummary } from './server'
 
 /*
  * The demo's vulnerability report. The real one is built by the server from package inventories
@@ -53,6 +53,15 @@ const DEMO: DemoVuln[] = [
       ['worker-01', '1.9.9-1ubuntu2.4', '1.9.9-1ubuntu2.5', ['sudo']],
       ['mon-01', '1.9.5p2-10.el9_3', '1.9.5p2-10.el9_5', ['sudo']],
     ],
+  },
+  {
+    id: 'DEMO-2026-0211',
+    cves: [],
+    severity: 'high',
+    score: 7.8,
+    summary: 'A local user can gain root through an out-of-bounds write in the kernel’s network packet scheduler.',
+    package: 'linux',
+    hits: ['web-01', 'web-02'].map((m): Hit => [m, '6.8.0-48.48', null, ['linux-modules-6.8.0-48-generic', 'linux-headers-6.8.0-48-generic']]),
   },
   {
     id: 'DEMO-2026-0219',
@@ -153,6 +162,9 @@ const isDueSoon = (at: string | null) => !!at && Date.parse(at) > Date.now() && 
 const status = (): VulnStatus => ({ updating: false, progress: null, builtAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: null, unchecked: 0, deadlines: DEADLINES })
 const fields = ({ id, cves, severity, score, summary }: Vuln): Vuln => ({ id, cves, severity, score, summary })
 
+/** As the server counts them, from one entry per hit; the demo's entries name no CVE, so each counts by its own id. */
+const totals = (hits: Vuln[]): FindingTotals => ({ cves: new Set(hits.flatMap((v) => (v.cves.length ? v.cves : [v.id]))).size, findings: hits.length })
+
 function minionRow(minion: string): VulnMinion {
   const s = SCANNED[minion]
   const counts = Object.fromEntries([...LEVELS, 'fixable'].map((k) => [k, 0])) as SeverityCounts
@@ -167,7 +179,7 @@ function minionRow(minion: string): VulnMinion {
     if (isOverdue(due)) overdue++
     if (isDueSoon(due)) dueSoon++
   }
-  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, packages: s.packages, error: null, counts, overdue, dueSoon }
+  return { minion, jid: '20261109080000000000', scannedAt: new Date(Date.now() - s.hoursAgo * 3600_000).toISOString(), os: s.os, ecosystem: s.ecosystem, packages: s.packages, error: null, counts, ...totals(visible().flatMap((v) => v.hits.filter((h) => h[0] === minion).map(() => v))), overdue, dueSoon }
 }
 
 /** accepted in this browser session; the demo forgets them on reload */
@@ -187,7 +199,7 @@ export const demoVulns = {
       const v = DEMO.find((x) => x.id === id)!
       return { id, vuln: fields(v), packages: [v.package], minions: v.hits.length, ...a }
     })
-    return delay({ ...status(), minions: Object.keys(SCANNED).sort().map(minionRow), vulns: list, accepted: acc })
+    return delay({ ...status(), totals: totals(visible().flatMap((v) => v.hits.map(() => v))), minions: Object.keys(SCANNED).sort().map(minionRow), vulns: list, accepted: acc })
   },
   minions: () => delay({ ...status(), minions: Object.keys(SCANNED).sort().map(minionRow) }),
   minion: (id: string) => {

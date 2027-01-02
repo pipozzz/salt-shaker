@@ -122,12 +122,18 @@ interface OsvRecord {
 
 const DISTRO_RATING: Record<string, Severity> = { critical: 'critical', important: 'high', high: 'high', moderate: 'medium', medium: 'medium', low: 'low', negligible: 'low', unimportant: 'low' }
 
-/** Bumped when vulnInfo() changes, so cached records are read from OSV.dev again. */
+/** Bumped when vulnInfo() needs something the cached records lack, so they're read from OSV.dev again. */
 const INFO_VERSION = 1
+
+/** The CVE ids a record names or, when it names none, the one in its own id, as in UBUNTU-CVE-2024-2511. */
+function cvesOf(named: string[], id: string): string[] {
+  const inId = id.match(/-(CVE-\d+-\d+)$/)?.[1]
+  return named.length || !inId ? named : [inId]
+}
 
 /** The parts of an OSV record we keep, with one severity for it. */
 export function vulnInfo(r: OsvRecord): VulnInfo {
-  const cves = [...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))]
+  const cves = cvesOf([...new Set([...(r.upstream ?? []), ...(r.aliases ?? []), r.id].filter((x) => /^CVE-\d+-\d+$/.test(x)))], r.id)
   const vector = r.severity?.find((s) => s.type === 'CVSS_V3')?.score
   const score = vector ? cvss3Score(vector) : null
   // the distribution's own rating first: it accounts for how the package is built and used there
@@ -183,21 +189,23 @@ export class OsvClient {
 
   /** The vulnerabilities affecting each package version, in the order asked. */
   async query(queries: OsvQuery[]): Promise<OsvRef[][]> {
-    const out: OsvRef[][] = []
+    const out: OsvRef[][] = queries.map(() => [])
     for (let i = 0; i < queries.length; i += 1000) {
-      const chunk = queries.slice(i, i + 1000)
-      const body = { queries: chunk.map((q) => ({ package: { name: q.name, ecosystem: q.ecosystem }, version: q.version })) }
-      const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
-      for (const [j, r] of res.results.entries()) {
-        const refs = [...(r.vulns ?? [])]
-        // a package with very many vulnerabilities is paged; the rest comes from the single query
-        let token = r.next_page_token
-        while (token) {
-          const more = await this.post<{ vulns?: { id: string; modified?: string }[]; next_page_token?: string }>('/v1/query', { ...body.queries[j], page_token: token })
-          refs.push(...(more.vulns ?? []).map((v) => ({ id: v.id, modified: v.modified ?? '' })))
-          token = more.next_page_token
+      let ask: { at: number; page_token?: string }[] = queries.slice(i, i + 1000).map((_, j) => ({ at: i + j }))
+      while (ask.length) {
+        const body = { queries: ask.map(({ at, page_token }) => ({ package: { name: queries[at].name, ecosystem: queries[at].ecosystem }, version: queries[at].version, page_token })) }
+        const res = await this.post<{ results: { vulns?: OsvRef[]; next_page_token?: string }[] }>('/v1/querybatch', body)
+        // a missing answer isn't "no vulnerabilities", and would be cached as that
+        if (res.results.length !== ask.length) throw new Error(`OSV.dev answered for ${res.results.length} of ${ask.length} packages`)
+        // a package with very many vulnerabilities is paged: ask again for just those. Not from
+        // /v1/query, which answers with the full records instead of their ids
+        const more: typeof ask = []
+        for (const [j, r] of res.results.entries()) {
+          const { at } = ask[j]
+          out[at].push(...(r.vulns ?? []))
+          if (r.next_page_token) more.push({ at, page_token: r.next_page_token })
         }
-        out.push(refs)
+        ask = more
       }
     }
     return out
@@ -927,7 +935,8 @@ export class VulnService {
       const have = new Set<string>()
       for (const r of rows) {
         const data = JSON.parse(r.data) as VulnInfo & { v?: number }
-        infos.set(r.id, data)
+        // cached before CVEs were read from ids
+        infos.set(r.id, { ...data, cves: cvesOf(data.cves, r.id) })
         if (r.modified === refs.get(r.id) && data.v === INFO_VERSION) have.add(r.id)
       }
       for (const id of c) if (!have.has(id)) missing.push(id)
@@ -1017,14 +1026,30 @@ export function unpackReport(data: string): VulnReport {
 export function severityCounts(findings: Finding[]) {
   const counts = Object.fromEntries(SEVERITIES.map((s) => [s, 0])) as Record<Severity, number>
   const seen = new Set<string>()
-  let fixable = 0
+  // in any of the packages it's in, as the list of vulnerabilities counts it
+  const fixable = new Set<string>()
   for (const f of findings) {
+    if (f.fixed) fixable.add(f.vuln.id)
     if (seen.has(f.vuln.id)) continue
     seen.add(f.vuln.id)
     counts[f.vuln.severity]++
-    if (f.fixed) fixable++
   }
-  return { ...counts, fixable }
+  return { ...counts, fixable: fixable.size }
+}
+
+/**
+ * The distinct CVEs on these minions, and the findings. A finding is one vulnerability in one package
+ * version on one minion, a row of the CSV export, so two installed kernels or two minions repeat a CVE.
+ * An advisory can cover several CVEs; a record that names none counts as one, by its own id.
+ */
+export function findingTotals(minions: Pick<MinionVulns, 'findings'>[]) {
+  const cves = new Set<string>()
+  let findings = 0
+  for (const m of minions) {
+    findings += m.findings.length
+    for (const { vuln } of m.findings) for (const id of vuln.cves.length ? vuln.cves : [vuln.id]) cves.add(id)
+  }
+  return { cves: cves.size, findings }
 }
 
 /** What a scheduled scan found on the minions that answered it: its notification and summary. */
